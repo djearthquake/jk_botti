@@ -26,6 +26,12 @@ static float mock_random_float_ret = 0.0f;
 int bot_ctf_tripmine = 0;
 qboolean g_is_ctf_map = FALSE;
 int bot_auto_gen_waypoints = 0;
+int bot_ctf_navigation = 0;
+
+// Stubs for CTF symbols defined in other units.
+qboolean BotHasTripmine(bot_t &pBot) { (void)pBot; return FALSE; }
+edict_t *BotFindTripminePickup(edict_t *pEdict, float radius) { (void)pEdict; (void)radius; return NULL; }
+int WaypointFindGoalWaypointForEntity(edict_t *pEntity, int flags, float max_dist) { (void)pEntity; (void)flags; (void)max_dist; return -1; }
 
 // Mock implementations - return clamped mock_random_*_ret values
 int mock_RANDOM_LONG2(int low, int high)
