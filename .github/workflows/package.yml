@@ -82,12 +82,12 @@ jobs:
           cp staging/jk_botti_mm_sse3.dll addons/jk_botti/dlls/
           cp staging/jk_botti_mm_avx2fma.dll addons/jk_botti/dlls/
       - name: Create release archive
-        run: tar c addons | xz > jk_botti-${{ inputs.version }}-win32.tar.xz
+        run: zip -r jk_botti-${{ inputs.version }}-win32.zip addons
       - name: Upload release artifact
         uses: actions/upload-artifact@v7
         with:
           name: jk_botti-${{ inputs.version }}-win32
-          path: jk_botti-${{ inputs.version }}-win32.tar.xz
+          path: jk_botti-${{ inputs.version }}-win32.zip
 
   create-release:
     if: ${{ inputs.create_release }}
@@ -109,10 +109,13 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: jk_botti-${{ inputs.version }}-win32
+      - name: Generate checksums
+        run: sha256sum jk_botti-*.tar.xz jk_botti-*.zip > SHA256SUMS
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             jk_botti-${{ inputs.version }}-linux_ubuntu2404.tar.xz
             jk_botti-${{ inputs.version }}-linux_ubuntu1804.tar.xz
-            jk_botti-${{ inputs.version }}-win32.tar.xz
+            jk_botti-${{ inputs.version }}-win32.zip
+            SHA256SUMS
