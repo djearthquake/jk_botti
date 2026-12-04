@@ -531,8 +531,12 @@ static void BotNameSeedRandom(void)
    // Map name, wall clock, generation counter, and this process's address
    // space all contribute.  A fast map restart still changes the order.
    seed = BotNameHashString(mapname);
-   seed ^= (unsigned int)(now * 1000000.0);
-   seed ^= (unsigned int)now;
+   // Go through 64-bit microseconds: converting the full double straight to
+   // 32-bit unsigned is undefined once the value exceeds UINT_MAX (the wall
+   // clock in seconds is already far beyond that when scaled by 1e6).
+   unsigned long long now_us = (unsigned long long)(now * 1000000.0);
+   seed ^= (unsigned int)now_us;
+   seed ^= (unsigned int)(now_us >> 32);
    seed ^= bot_name_bag_generation * 2654435761u;
    seed ^= (unsigned int)(size_t)&bot_name_bag;
 

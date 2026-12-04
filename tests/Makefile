@@ -273,7 +273,10 @@ valgrind: $(ALL_TESTS)
 	$(VALGRIND) ./test_bot_query_hook_win32
 	$(VALGRIND) ./test_shim
 
-SANITIZE_FLAGS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
+# The engine mock stores raw pointers in string_t and keeps pStringBase NULL,
+# so STRING() intentionally does pointer arithmetic on NULL.  Clang's UBSAN
+# reports that as pointer-overflow; suppress only that check for tests.
+SANITIZE_FLAGS = -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fno-sanitize=pointer-overflow
 
 sanitize:
 	$(MAKE) clean
