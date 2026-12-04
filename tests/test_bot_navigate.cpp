@@ -22,6 +22,11 @@ static float mock_random_float_ret = 0.0f;
 #undef RANDOM_LONG2
 #undef RANDOM_FLOAT2
 
+// Stubs for CTF symbols defined in dll.cpp.
+int bot_ctf_tripmine = 0;
+qboolean g_is_ctf_map = FALSE;
+int bot_auto_gen_waypoints = 0;
+
 // Mock implementations - return clamped mock_random_*_ret values
 int mock_RANDOM_LONG2(int low, int high)
 {

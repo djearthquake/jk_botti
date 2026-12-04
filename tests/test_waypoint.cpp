@@ -17,6 +17,11 @@
 // Include the source file under test (brings in all its headers + static functions)
 #include "../waypoint.cpp"
 
+// Stubs for CTF/autowaypoint symbols defined in other units.
+qboolean g_is_ctf_map = FALSE;
+int bot_auto_gen_waypoints = 0;
+int BotCTFGetFlagTeamNum(edict_t *pFlag) { (void)pFlag; return 0; }
+
 // Test infrastructure
 #include "engine_mock.h"
 #include "test_common.h"
