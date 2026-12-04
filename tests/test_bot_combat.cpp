@@ -22,6 +22,12 @@ static float mock_random_float_ret = 0.0f;
 #undef RANDOM_LONG2
 #undef RANDOM_FLOAT2
 
+// Stubs for CTF symbols referenced by bot_combat.cpp but defined in other units.
+int bot_ctf_tripmine = 0;
+qboolean g_is_ctf_map = FALSE;
+int BotCTFGetBotTeamNum(edict_t *pEdict) { (void)pEdict; return 0; }
+int BotCTFGetFlagTeamNum(edict_t *pFlag) { (void)pFlag; return 0; }
+
 // Mock implementations - return clamped mock_random_*_ret values
 int mock_RANDOM_LONG2(int low, int high)
 {

@@ -179,6 +179,8 @@ void WaypointSymmetrizeLinksFlat(int index) { (void)index; }
 // dll.cpp CTF globals
 qboolean g_is_ctf_map = FALSE;
 int bot_ctf_tripmine = 1;
+int BotCTFGetBotTeamNum(edict_t *pEdict) { (void)pEdict; return 0; }
+int BotCTFGetFlagTeamNum(edict_t *pFlag) { (void)pFlag; return 0; }
 
 // ============================================================
 // Controllable stubs (override weak defaults from engine_mock.cpp)
