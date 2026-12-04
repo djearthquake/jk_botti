@@ -1200,7 +1200,7 @@ static int test_BotChatTalk(void)
    ASSERT_INT(bot.b_bot_say, FALSE);
    PASS();
 
-   TEST("skip: percent=0 -> no chat and no cooldown");
+   TEST("skip: percent=0 -> no chat, cooldown still advances");
    reset_chat_state();
    bot_edict = &mock_edicts[1];
    setup_bot_for_chat_test(bot, bot_edict);
@@ -1211,8 +1211,9 @@ static int test_BotChatTalk(void)
    bot_chat[0].can_modify = FALSE;
    BotChatTalk(bot);
    ASSERT_INT(bot.b_bot_say, FALSE);
-   // Cooldown should NOT be set when percent check suppresses chat
-   ASSERT_FLOAT_NEAR(bot.f_bot_chat_time, 0.0, 0.01);
+   // Timer advances even when the percent roll suppresses chat, so the
+   // probability applies per interval instead of per frame.
+   ASSERT_FLOAT_NEAR(bot.f_bot_chat_time, gpGlobals->time + 30.0, 0.01);
    PASS();
 
    TEST("success: sets message and 30s cooldown");

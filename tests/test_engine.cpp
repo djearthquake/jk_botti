@@ -35,6 +35,9 @@ int get_cvars = 0;
 qboolean aim_fix = FALSE;
 float turn_skill = 3.0;
 
+// dll.cpp function called by engine.cpp
+void BotHandleLoggedMessage(const char *msg) { (void)msg; }
+
 // ============================================================
 // Tracking stubs for BotClient_Valve_* functions
 // ============================================================

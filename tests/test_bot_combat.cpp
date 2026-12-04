@@ -2483,6 +2483,8 @@ static int test_bot_detonate_satchel(void)
    testbot.f_satchel_detonate_time = gpGlobals->time + 30.0;
    testbot.b_satchel_detonating = TRUE;
    testbot.current_weapon.iId = VALVE_WEAPON_GLOCK;
+   // Bot carries the satchel but is currently holding the glock.
+   pBotEdict->v.weapons |= (1u << VALVE_WEAPON_SATCHEL);
    pBotEdict->v.button = 0;
    ASSERT_INT(BotDetonateSatchel(testbot), TRUE);
    // Should have called UTIL_SelectItem and set shoot_time

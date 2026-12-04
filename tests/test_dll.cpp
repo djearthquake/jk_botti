@@ -292,6 +292,29 @@ static const char *mock_pfnCVarGetString(const char *name)
    return "";
 }
 
+// StartFrame syncs the bot management settings from cvars every frame.
+// Mirror the test-controlled globals so direct global setup still works.
+static float mock_pfnCVarGetFloat(const char *name)
+{
+   extern int min_bots;
+   extern int max_bots;
+   extern qboolean bot_join_after_player;
+
+   if (strcmp(name, "min_bots") == 0)
+      return (float)min_bots;
+   if (strcmp(name, "max_bots") == 0)
+      return (float)max_bots;
+   if (strcmp(name, "bot_join_after_player") == 0)
+      return bot_join_after_player ? 1.0f : 0.0f;
+   if (strcmp(name, "bm_gluon_mod") == 0)
+      return mock_cvar_bm_gluon_mod_val;
+   if (strcmp(name, "displaysoundlist") == 0)
+      return mock_cvar_displaysoundlist_val;
+   if (strcmp(name, "sv_gravity") == 0)
+      return mock_cvar_sv_gravity_val;
+   return 0.0f;
+}
+
 // ============================================================
 // Mock for REG_SVR_COMMAND (pfnAddServerCommand)
 // ============================================================
@@ -389,6 +412,7 @@ static void reset_test_state(void)
    g_engfuncs.pfnCVarRegister = mock_pfnCVarRegister;
    g_engfuncs.pfnCVarSetString = mock_pfnCVarSetString;
    g_engfuncs.pfnCVarGetString = mock_pfnCVarGetString;
+   g_engfuncs.pfnCVarGetFloat = mock_pfnCVarGetFloat;
    g_engfuncs.pfnAddServerCommand = mock_pfnAddServerCommand;
    g_engfuncs.pfnIsDedicatedServer = mock_pfnIsDedicatedServer;
    g_engfuncs.pfnGetCurrentPlayer = mock_pfnGetCurrentPlayer;
@@ -817,7 +841,8 @@ static int test_spawn_worldspawn_sets_bot_check_time(void)
    mock_set_classname(pWorld, "worldspawn");
 
    api_table.pfnSpawn(pWorld);
-   ASSERT_FLOAT(bot_check_time, 25.0);
+   // 15 second startup grace period after a map load.
+   ASSERT_FLOAT(bot_check_time, 35.0);
 
    PASS();
    return 0;

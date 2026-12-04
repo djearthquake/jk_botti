@@ -3127,7 +3127,7 @@ static int test_BotFindItem_closer_tripmine(void)
 
 static int test_BotFindItem_func_ladder_no_waypoints(void)
 {
-   TEST("BotFindItem: func_ladder with num_waypoints=0");
+   TEST("BotFindItem: func_ladder is not a pickup item");
    setup_engine_funcs();
 
    edict_t *e = mock_alloc_edict();
@@ -3136,7 +3136,7 @@ static int test_BotFindItem_func_ladder_no_waypoints(void)
    bot.f_find_item = 0.0;
    bot.f_last_item_found = -1;
    bot.f_end_use_ladder_time = 0.0;
-   num_waypoints = 0; // enable ladder search
+   num_waypoints = 0; // waypoint navigation handles ladder use
 
    edict_t *ladder = mock_alloc_edict();
    mock_set_classname(ladder, "func_ladder");
@@ -3146,7 +3146,8 @@ static int test_BotFindItem_func_ladder_no_waypoints(void)
 
    BotFindItem(bot);
 
-   ASSERT_PTR_EQ(bot.pBotPickupItem, ladder);
+   // Ladders are navigation aids, never pickup items.
+   ASSERT_PTR_NULL(bot.pBotPickupItem);
 
    PASS();
    return 0;

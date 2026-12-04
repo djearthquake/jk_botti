@@ -84,6 +84,18 @@ qboolean WaypointLoad(edict_t *pEntity) { (void)pEntity; return FALSE; }
 void WaypointSave(void) {}
 void WaypointPrintInfo(edict_t *pEntity) { (void)pEntity; }
 void WaypointUpdate(edict_t *pEntity) { (void)pEntity; }
+void WaypointClear(void) {}
+int WaypointAddAt(edict_t *pEntity) { (void)pEntity; return 0; }
+qboolean WaypointGenerateStart(void) { return FALSE; }
+qboolean WaypointGenerateActive(void) { return FALSE; }
+int WaypointGenerateAdded(void) { return 0; }
+
+// CTF helpers from bot_navigate.cpp / bot_combat.cpp
+qboolean g_is_ctf_map = FALSE;
+int BotCTFGetPlayerTeamNum(edict_t *pEdict) { (void)pEdict; return 0; }
+int BotCTFGetFlagTeamNum(edict_t *pFlag) { (void)pFlag; return 0; }
+edict_t *BotCTFGetFlagCarrier(edict_t *pFlag) { (void)pFlag; return NULL; }
+int BotGetTripmineWeaponId(void) { return 0; }
 
 // ============================================================
 // Externs from commands.cpp
@@ -155,6 +167,22 @@ static int mock_dedicated_server_value;
 static int mock_pfnIsDedicatedServer(void)
 {
    return mock_dedicated_server_value;
+}
+
+// ============================================================
+// Mock for CVAR_SET_STRING / CVAR_SET_FLOAT
+// ============================================================
+
+static void mock_pfnCVarSetString(const char *name, const char *value)
+{
+   (void)name;
+   (void)value;
+}
+
+static void mock_pfnCVarSetFloat(const char *name, float value)
+{
+   (void)name;
+   (void)value;
 }
 
 // ============================================================
@@ -255,6 +283,8 @@ static void reset_test_state(void)
    g_engfuncs.pfnServerCommand = mock_pfnServerCommand;
    g_engfuncs.pfnServerExecute = mock_pfnServerExecute;
    g_engfuncs.pfnIsDedicatedServer = mock_pfnIsDedicatedServer;
+   g_engfuncs.pfnCVarSetString = mock_pfnCVarSetString;
+   g_engfuncs.pfnCVarSetFloat = mock_pfnCVarSetFloat;
 
    memset(mock_argv_values, 0, sizeof(mock_argv_values));
    mock_argc_value = 0;
