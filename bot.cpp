@@ -617,7 +617,7 @@ static void BotPickName( char *name_buffer, int sizeof_name_buffer )
 {
    int name_index = -1;
    int fallback = -1;
-   int tries;
+   int remaining;
 
    if (number_names == 0)
    {
@@ -630,12 +630,25 @@ static void BotPickName( char *name_buffer, int sizeof_name_buffer )
 
    // Draw from the shuffled bag.  If a name is currently held by a human or
    // another bot, skip it and keep drawing so we don't hand out duplicates.
-   for (tries = 0; tries < number_names; tries++)
+   // A refill mid-search can redraw names already checked, so remember which
+   // ones were seen and stop after every configured name has been tried once.
+   static unsigned char tried[(MAX_BOT_NAMES + 7) / 8];
+   memset(tried, 0, (number_names + 7) / 8);
+   remaining = number_names;
+
+   while (remaining > 0)
    {
       if (bot_name_bag_pos >= bot_name_bag_count)
          BotNameBagRefill();
 
       name_index = bot_name_bag[bot_name_bag_pos++];
+
+      unsigned char bit = (unsigned char)(1u << (name_index & 7));
+      if (tried[name_index >> 3] & bit)
+         continue;
+
+      tried[name_index >> 3] |= bit;
+      remaining--;
 
       if (!BotNameIsUsed(name_index))
          break;
