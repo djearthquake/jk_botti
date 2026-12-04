@@ -6,6 +6,12 @@
 
 #include <string.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
 #include <extdll.h>
 #include <dllapi.h>
 #include <h_export.h>
@@ -1021,8 +1027,93 @@ int UTIL_GetTeamModelMappingCount(void)
 }
 
 // return team string based on custom model mapping or model name (default HL1)
+// ---------------------------------------------------------------------------
+// Game-mod team name lookup (e.g. Opposing Force CTF).
+// Some mods export "GetTeamName(edict_t*)" which returns the real in-game team
+// name ("Black Mesa" / "Opposing Force" etc). We dlopen the game dll once and
+// use it so bots know their team even when the mod keeps teams internally.
+// ---------------------------------------------------------------------------
+typedef const char * (*util_get_team_name_fn)(edict_t *pEdict);
+
+static util_get_team_name_fn s_pfnGameGetTeamName = NULL;
+static qboolean s_tried_game_getteamname = FALSE;
+
+static void UTIL_TryLoadGameGetTeamName(void)
+{
+   if (s_tried_game_getteamname)
+      return;
+   s_tried_game_getteamname = TRUE;
+
+   // candidate paths for the game dll (linux first, then win32)
+   static const char *candidates[] = {
+      "gearbox/dlls/opfor.so",
+      "dlls/opfor.so",
+      "gearbox/dlls/opfor.dll",
+      "dlls/opfor.dll",
+      NULL
+   };
+
+   for (int i = 0; candidates[i]; i++)
+   {
+      char errbuf[256] = {0};
+#ifdef _WIN32
+      HMODULE h = LoadLibraryA(candidates[i]);
+      if (!h) { UTIL_ConsolePrintf("jk_botti: game dll \"%s\" not loadable\n", candidates[i]); continue; }
+      s_pfnGameGetTeamName = (util_get_team_name_fn)GetProcAddress(h, "GetTeamName");
+#else
+      void *h = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+      if (!h)
+      {
+         const char *e = dlerror();
+         UTIL_ConsolePrintf("jk_botti: game dll \"%s\" load failed: %s\n", candidates[i], e ? e : "?");
+         continue;
+      }
+      s_pfnGameGetTeamName = (util_get_team_name_fn)dlsym(h, "GetTeamName");
+      if (!s_pfnGameGetTeamName)
+         s_pfnGameGetTeamName = (util_get_team_name_fn)dlsym(h, "_Z11GetTeamNameP7edict_s");
+#endif
+      if (s_pfnGameGetTeamName)
+      {
+         UTIL_ConsolePrintf("jk_botti: using game mod team names from \"%s\"\n", candidates[i]);
+         return;
+      }
+      UTIL_ConsolePrintf("jk_botti: \"%s\" has no GetTeamName\n", candidates[i]);
+   }
+}
+
+// Returns the game's own team name for an entity, or NULL if unavailable.
+const char *UTIL_GetGameTeamName(edict_t *pEntity)
+{
+   if (!pEntity || FNullEnt(pEntity))
+      return NULL;
+
+   UTIL_TryLoadGameGetTeamName();
+   if (!s_pfnGameGetTeamName)
+      return NULL;
+
+   const char *name = s_pfnGameGetTeamName(pEntity);
+   if (!name || !*name)
+      return NULL;
+
+   // Reject obvious garbage (unassigned/empty)
+   if (name[0] == '\0' || name[0] == '\x01' || name[0] == '\x02')
+      return NULL;
+
+   return name;
+}
+
 char * UTIL_GetTeam(edict_t *pEntity, char *teamstr, size_t slen)
 {
+   // Prefer the game mod's own team name when available (OP4 CTF etc.)
+   {
+      const char *gteam = UTIL_GetGameTeamName(pEntity);
+      if (gteam)
+      {
+         safe_strcopy(teamstr, slen, gteam);
+         return(teamstr);
+      }
+   }
+
    const char *model = INFOKEY_VALUE(GET_INFOKEYBUFFER(pEntity), "model");
 
    // Look up model in custom team mapping

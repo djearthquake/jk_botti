@@ -208,6 +208,13 @@ void InitWeaponSelect(int submod_id);
 int GetAmmoItemFlag(const char * classname);
 int GetWeaponItemFlag(const char * classname);
 
+// Look up the weapon id (the bit index used in v.weapons) of a weapon by its
+// entity classname, using the weapon list the game sent us at start up.
+// Returns -1 if the current game mod does not have that weapon at all.
+// This is used for weapons that only exist in some mods (e.g. the OP4 trip
+// mine) so no hard coded weapon ids are needed.
+int BotGetWeaponIdByClassname(const char * classname);
+
 qboolean BotSkilledEnoughForPrimaryAttack(bot_t &pBot, const bot_weapon_select_t &select);
 qboolean BotSkilledEnoughForSecondaryAttack(bot_t &pBot, const bot_weapon_select_t &select);
 qboolean BotIsCarryingWeapon(bot_t &pBot, int weapon_id);

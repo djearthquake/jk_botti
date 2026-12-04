@@ -19,6 +19,7 @@
 #include "bot_weapons.h"
 #include "bot_sound.h"
 #include "bot_trace.h"
+#include "util.h"
 
 
 extern WAYPOINT waypoints[MAX_WAYPOINTS];
@@ -178,6 +179,42 @@ float BotChangeYaw( bot_t &pBot, float speed )
 }
 
 
+static void BotMarkBadLadderWaypoint(bot_t &pBot, int wpt, float duration)
+{
+   if (wpt < 0 || wpt >= num_waypoints)
+      return;
+   if (!(waypoints[wpt].flags & W_FL_LADDER))
+      return;
+
+   float now = gpGlobals->time;
+   int slot = -1;
+   int oldest = 0;
+   for (int i = 0; i < 4; i++)
+   {
+      if (pBot.bad_ladder_wpt[i] == wpt)
+         slot = i;
+      if (pBot.f_bad_ladder_wpt_until[i] <= 0.0f || pBot.f_bad_ladder_wpt_until[i] < pBot.f_bad_ladder_wpt_until[oldest])
+         oldest = i;
+   }
+   if (slot < 0)
+      slot = oldest;
+   pBot.bad_ladder_wpt[slot] = wpt;
+   pBot.f_bad_ladder_wpt_until[slot] = now + duration;
+}
+
+static qboolean BotIsBadLadderWaypoint(bot_t &pBot, int wpt)
+{
+   if (wpt < 0)
+      return FALSE;
+   float now = gpGlobals->time;
+   for (int i = 0; i < 4; i++)
+   {
+      if (pBot.bad_ladder_wpt[i] == wpt && pBot.f_bad_ladder_wpt_until[i] > now)
+         return TRUE;
+   }
+   return FALSE;
+}
+
 static void BotFindWaypoint_RankByDistance( bot_t &pBot, float *min_distance, int *min_index )
 {
    int index;
@@ -185,6 +222,9 @@ static void BotFindWaypoint_RankByDistance( bot_t &pBot, float *min_distance, in
    float distance;
 
    edict_t *pEdict = pBot.pEdict;
+
+   if (pBot.curr_waypoint_index < 0 || pBot.curr_waypoint_index >= num_waypoints)
+      return;
 
    index = WaypointFindPath(path_index, pBot.curr_waypoint_index);
 
@@ -196,7 +236,8 @@ static void BotFindWaypoint_RankByDistance( bot_t &pBot, float *min_distance, in
           (index != pBot.prev_waypoint_index[1]) &&
           (index != pBot.prev_waypoint_index[2]) &&
           (index != pBot.prev_waypoint_index[3]) &&
-          (index != pBot.prev_waypoint_index[4]))
+          (index != pBot.prev_waypoint_index[4]) &&
+          !BotIsBadLadderWaypoint(pBot, index))
       {
          // find the distance from the bot to this waypoint
          distance = (pEdict->v.origin - waypoints[index].origin).Length();
@@ -461,7 +502,7 @@ static qboolean BotFindWaypointGoalCriticalHealth(bot_t &pBot)
 }
 
 
-static qboolean BotFindWaypointGoalTrackSound(bot_t &pBot, edict_t *&pTrackSoundEdict, int &index, float &mindistance, int &goal_type)
+qboolean BotFindWaypointGoalTrackSound(bot_t &pBot, edict_t *&pTrackSoundEdict, int &index, float &mindistance, int &goal_type)
 {
    int temp_index = BotGetSoundWaypoint(pBot, NULL, &pTrackSoundEdict);
 
@@ -495,7 +536,7 @@ static qboolean BotFindWaypointGoalTrackSound(bot_t &pBot, edict_t *&pTrackSound
 }
 
 
-static void BotFindWaypointGoalSearchHealthArmor(bot_t &pBot, int &index, float &mindistance, int &goal_type)
+void BotFindWaypointGoalSearchHealthArmor(bot_t &pBot, int &index, float &mindistance, int &goal_type)
 {
    edict_t *pEdict = pBot.pEdict;
 
@@ -547,7 +588,7 @@ static void BotFindWaypointGoalSearchHealthArmor(bot_t &pBot, int &index, float 
 }
 
 
-static void BotFindWaypointGoalSearchWeaponAmmo(bot_t &pBot, int &index, float &mindistance, int &goal_type)
+void BotFindWaypointGoalSearchWeaponAmmo(bot_t &pBot, int &index, float &mindistance, int &goal_type)
 {
    edict_t *pEdict = pBot.pEdict;
    bot_weapon_select_t *pSelect = &weapon_select[0];
@@ -670,9 +711,1004 @@ static qboolean BotFindWaypointGoalEnemy(bot_t &pBot)
 }
 
 
-static void BotFindWaypointGoal( bot_t &pBot )
+// --- Simple CTF awareness (HPB-style): flags by entity/model, team/state, carry/home ---
+extern qboolean g_is_ctf_map;
+
+int BotCTFGetBotTeamNum(edict_t *pEdict)
+{
+   // 1 = Black Mesa, 2 = Opposing Force
+   if (!pEdict) return 0;
+
+   // PRIMARY: the game mod's own team name (authoritative - OP4 CTF keeps teams internally)
+   {
+      const char *gteam = UTIL_GetGameTeamName(pEdict);
+      if (gteam)
+      {
+         if (!stricmp(gteam, "opposing force") || !stricmp(gteam, "opfor"))
+            return 2;
+         if (!stricmp(gteam, "black mesa") || !stricmp(gteam, "blackmesa"))
+            return 1;
+      }
+   }
+
+   // SECONDARY: bots - our explicit ctf_desired_team assignment (jointeam alternation)
+   for (int i = 0; i < 32; i++)
+   {
+      if (bots[i].is_used && bots[i].pEdict == pEdict)
+      {
+         if (bots[i].ctf_desired_team >= 1 && bots[i].ctf_desired_team <= 2)
+            return bots[i].ctf_desired_team;
+         break;
+      }
+   }
+
+   // Humans and bots: v.team (set by engine after jointeam/selectchar)
+   if (g_is_ctf_map)
+   {
+      int t = (int)pEdict->v.team;
+      if (t == 1 || t == 2)
+         return t;
+   }
+
+   // UTIL_GetTeam string fallback
+   char team[32] = {0};
+   UTIL_GetTeam(pEdict, team, sizeof(team));
+   if (!stricmp(team, "opposing force") || !stricmp(team, "opfor"))
+      return 2;
+   if (!stricmp(team, "black mesa") || !stricmp(team, "blackmesa"))
+      return 1;
+
+   // Don't guess - return 0 (unknown). Bots on unknown team don't do CTF objectives.
+   return 0;
+}
+
+static edict_t *BotCTFFindBaseForTeam(int team_num); // forward declaration
+
+// Cached flag/base -> team mapping. Resolved ONCE at map start using the most
+// reliable source available: the bots themselves (we assign their teams via jointeam).
+// Chain: bot team -> nearest base (voting) -> flag at that base (proximity, exact at spawn).
+// After resolution the mapping is fixed for the whole game.
+static edict_t *g_ctf_flag_ref[2] = {NULL, NULL}; // [0] = team 1 flag, [1] = team 2 flag
+static edict_t *g_ctf_base_ref[2] = {NULL, NULL}; // [0] = team 1 base, [1] = team 2 base
+static qboolean g_ctf_flags_resolved = FALSE;
+
+void BotCTFResetFlagTeams(void)
+{
+   g_ctf_flag_ref[0] = NULL;
+   g_ctf_flag_ref[1] = NULL;
+   g_ctf_base_ref[0] = NULL;
+   g_ctf_base_ref[1] = NULL;
+   g_ctf_flags_resolved = FALSE;
+}
+
+// Collect up to max entity pointers of a given classname
+static int BotCTFCollectEntities(const char *classname, edict_t **out, int max_count)
+{
+   int count = 0;
+   edict_t *p = NULL;
+   while ((p = UTIL_FindEntityByClassname(p, classname)) != NULL && count < max_count)
+      out[count++] = p;
+   return count;
+}
+
+// Resolve base teams by letting the bots vote (nearest base to each bot).
+// Returns TRUE if both teams got a base.
+static qboolean BotCTFResolveBasesByBotVote(edict_t **bases, int base_count)
+{
+   int votes[4][3]; // [base][team]
+   for (int i = 0; i < 4; i++)
+   {
+      votes[i][0] = 0;
+      votes[i][1] = 0;
+      votes[i][2] = 0;
+   }
+
+   for (int i = 0; i < 32; i++)
+   {
+      if (!bots[i].is_used || !bots[i].pEdict)
+         continue;
+      int team = bots[i].ctf_desired_team;
+      if (team != 1 && team != 2)
+         continue;
+      // nearest base to this bot
+      int nearest = -1;
+      float best = 1e9f;
+      for (int b = 0; b < base_count; b++)
+      {
+         float d = (bots[i].pEdict->v.origin - bases[b]->v.origin).Length();
+         if (d < best)
+         {
+            best = d;
+            nearest = b;
+         }
+      }
+      if (nearest >= 0 && best < 3000.0f)
+         votes[nearest][team]++;
+   }
+
+   int team1_base = -1, team2_base = -1;
+   for (int b = 0; b < base_count; b++)
+   {
+      if (votes[b][1] > votes[b][2] && votes[b][1] > 0)
+         team1_base = b;
+      else if (votes[b][2] > votes[b][1] && votes[b][2] > 0)
+         team2_base = b;
+   }
+
+   if (team1_base < 0 || team2_base < 0)
+      return FALSE;
+
+   g_ctf_base_ref[0] = bases[team1_base];
+   g_ctf_base_ref[1] = bases[team2_base];
+   return TRUE;
+}
+
+static void BotCTFResolveFlagTeams(void)
+{
+   if (g_ctf_flags_resolved)
+      return;
+
+   edict_t *flags[4];
+   int flag_count = BotCTFCollectEntities("item_ctfflag", flags, 4);
+   if (flag_count < 2)
+      return; // wait until both flags exist
+
+   edict_t *bases[4];
+   int base_count = BotCTFCollectEntities("item_ctfbase", bases, 4);
+
+   // Method A (most reliable): bot voting determines base teams, then flags by proximity
+   if (base_count >= 2 && BotCTFResolveBasesByBotVote(bases, base_count))
+   {
+      int assigned = 0;
+      for (int f = 0; f < flag_count && assigned < 2; f++)
+      {
+         float d1 = (flags[f]->v.origin - g_ctf_base_ref[0]->v.origin).Length();
+         float d2 = (flags[f]->v.origin - g_ctf_base_ref[1]->v.origin).Length();
+         if (d1 < d2)
+         {
+            if (!g_ctf_flag_ref[0]) { g_ctf_flag_ref[0] = flags[f]; assigned++; }
+         }
+         else
+         {
+            if (!g_ctf_flag_ref[1]) { g_ctf_flag_ref[1] = flags[f]; assigned++; }
+         }
+      }
+      if (assigned == 2)
+      {
+         g_ctf_flags_resolved = TRUE;
+         return;
+      }
+      // reset partial assignment and try other methods
+      g_ctf_flag_ref[0] = NULL;
+      g_ctf_flag_ref[1] = NULL;
+   }
+
+   // Method B: v.team on both flags, if they differ
+   {
+      int t0 = (int)flags[0]->v.team;
+      int t1 = (int)flags[1]->v.team;
+      if ((t0 == 1 || t0 == 2) && (t1 == 1 || t1 == 2) && t0 != t1)
+      {
+         if (t0 == 1) { g_ctf_flag_ref[0] = flags[0]; g_ctf_flag_ref[1] = flags[1]; }
+         else          { g_ctf_flag_ref[0] = flags[1]; g_ctf_flag_ref[1] = flags[0]; }
+         g_ctf_flags_resolved = TRUE;
+         return;
+      }
+   }
+
+   // Method C: model names on flags
+   {
+      int m0 = 0, m1 = 0;
+      const char *mdl0 = STRING(flags[0]->v.model);
+      const char *mdl1 = STRING(flags[1]->v.model);
+      if (mdl0)
+      {
+         if (strstr(mdl0, "mil_")) m0 = 2;
+         else if (strstr(mdl0, "civ_")) m0 = 1;
+      }
+      if (mdl1)
+      {
+         if (strstr(mdl1, "mil_")) m1 = 2;
+         else if (strstr(mdl1, "civ_")) m1 = 1;
+      }
+      if (m0 >= 1 && m1 >= 1 && m0 != m1)
+      {
+         if (m0 == 1) { g_ctf_flag_ref[0] = flags[0]; g_ctf_flag_ref[1] = flags[1]; }
+         else          { g_ctf_flag_ref[0] = flags[1]; g_ctf_flag_ref[1] = flags[0]; }
+         g_ctf_flags_resolved = TRUE;
+         return;
+      }
+   }
+
+   // Method D: proximity to bases using base v.team / model heuristics
+   {
+      edict_t *b1 = NULL, *b2 = NULL;
+      for (int b = 0; b < base_count; b++)
+      {
+         int bt = 0;
+         const char *mdl = STRING(bases[b]->v.model);
+         if (mdl)
+         {
+            if (strstr(mdl, "mil_")) bt = 2;
+            else if (strstr(mdl, "civ_")) bt = 1;
+         }
+         if (bt == 0)
+         {
+            int vt = (int)bases[b]->v.team;
+            if (vt == 1 || vt == 2) bt = vt;
+         }
+         if (bt == 1 && !b1) b1 = bases[b];
+         else if (bt == 2 && !b2) b2 = bases[b];
+      }
+      if (b1 && b2)
+      {
+         g_ctf_base_ref[0] = b1;
+         g_ctf_base_ref[1] = b2;
+         float d0 = (flags[0]->v.origin - b1->v.origin).Length();
+         float d1 = (flags[0]->v.origin - b2->v.origin).Length();
+         if (d0 < d1) { g_ctf_flag_ref[0] = flags[0]; g_ctf_flag_ref[1] = flags[1]; }
+         else          { g_ctf_flag_ref[0] = flags[1]; g_ctf_flag_ref[1] = flags[0]; }
+         g_ctf_flags_resolved = TRUE;
+         return;
+      }
+   }
+}
+
+int BotCTFGetFlagTeamNum(edict_t *pFlag)
+{
+   if (!pFlag) return 0;
+
+   // Use cached mapping (stable for whole game)
+   BotCTFResolveFlagTeams();
+   if (g_ctf_flags_resolved)
+   {
+      if (pFlag == g_ctf_flag_ref[0]) return 1;
+      if (pFlag == g_ctf_flag_ref[1]) return 2;
+   }
+
+   // Fallback: v.team on the flag entity
+   if (g_is_ctf_map)
+   {
+      int t = (int)pFlag->v.team;
+      if (t == 1 || t == 2)
+         return t;
+   }
+
+   // Fallback: entity index - first item_ctfflag found = team 1, second = team 2
+   edict_t *p = NULL;
+   int idx = 0;
+   while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+   {
+      if (p == pFlag)
+         return (idx == 0) ? 1 : 2;
+      idx++;
+   }
+
+   return 1; // default to team 1
+}
+
+static edict_t *BotCTFFindFlagForTeam(int team_num)
+{
+   // Use cached mapping first (stable for whole game)
+   BotCTFResolveFlagTeams();
+   if (g_ctf_flags_resolved)
+   {
+      if (team_num == 1 && g_ctf_flag_ref[0]) return g_ctf_flag_ref[0];
+      if (team_num == 2 && g_ctf_flag_ref[1]) return g_ctf_flag_ref[1];
+      return NULL;
+   }
+
+   edict_t *p = NULL;
+   while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+   {
+      if (BotCTFGetFlagTeamNum(p) == team_num)
+         return p;
+   }
+   return NULL;
+}
+
+static edict_t *BotCTFFindBaseForTeam(int team_num)
+{
+   // Use cached mapping first (resolved from bot voting - most reliable)
+   BotCTFResolveFlagTeams();
+   if (g_ctf_flags_resolved)
+   {
+      if (team_num == 1 && g_ctf_base_ref[0]) return g_ctf_base_ref[0];
+      if (team_num == 2 && g_ctf_base_ref[1]) return g_ctf_base_ref[1];
+      return NULL;
+   }
+
+   edict_t *p = NULL;
+   while ((p = UTIL_FindEntityByClassname(p, "item_ctfbase")) != NULL)
+   {
+      const char *mdl = STRING(p->v.model);
+      int base_team = 0;
+      if (mdl && strstr(mdl, "mil_")) base_team = 2;
+      else if (mdl && strstr(mdl, "civ_")) base_team = 1;
+      if (base_team == 0 && p->v.team != 0) base_team = (int)p->v.team;
+      if (base_team == team_num) return p;
+   }
+   return NULL;
+}
+
+// Get the PLAYER carrying a flag. OP4 CTF can leave v.owner set to a non-player
+// or stale entity (and may not clear it on cap/return), so only treat the owner
+// as a carrier if it is a real client entity and the flag is not at its home base.
+edict_t *BotCTFGetFlagCarrier(edict_t *pFlag)
+{
+   if (!pFlag) return NULL;
+   edict_t *owner = pFlag->v.owner;
+   if (!owner || FNullEnt(owner) || owner->free)
+      return NULL;
+   // Must be a player/client entity to be a carrier
+   if (!(owner->v.flags & FL_CLIENT))
+      return NULL;
+
+   // Stale owner guard: if the flag is at its home base, it's not being carried.
+   int team_num = BotCTFGetFlagTeamNum(pFlag);
+   if (team_num != 0)
+   {
+      edict_t *base = BotCTFFindBaseForTeam(team_num);
+      if (base && (pFlag->v.origin - base->v.origin).Length() < 150.0f)
+         return NULL;
+   }
+
+   return owner;
+}
+
+static qboolean BotCTFIsFlagAtHome(edict_t *pFlag, edict_t *pBase)
+{
+   if (!pFlag) return FALSE;
+   // If we can't find the base, assume flag is at home (prevents chasing own flag)
+   if (!pBase) return TRUE;
+   qboolean at_home = (pFlag->v.origin - pBase->v.origin).Length() < 150.0f;
+   if (at_home)
+      return TRUE;
+   if (BotCTFGetFlagCarrier(pFlag)) return FALSE; // carried by someone
+   return FALSE;
+}
+
+// Helper: try to set a waypoint goal toward a CTF target; only fall back to
+// direct hone-in when no waypoint path exists. Returns TRUE if a goal was set.
+// A bot may pick up a trip mine (OP4) that is lying nearby and use it to
+// slow down the enemies that run over it. Only short range pickups are
+// considered so no bot runs across the map for a mine.
+static qboolean BotCTFGoForTripmine(bot_t &pBot)
+{
+   if (!bot_ctf_tripmine || submod_id != SUBMOD_OP4)
+      return FALSE;
+
+   // already on our way to a mine? keep walking to it
+   if (pBot.pTripminePickup)
+   {
+      if (FNullEnt(pBot.pTripminePickup) ||
+          BotHasTripmine(pBot) ||
+          gpGlobals->time > pBot.f_tripmine_pickup_time)
+      {
+         pBot.pTripminePickup = NULL;
+      }
+      else
+      {
+         pBot.b_direct_move = TRUE;
+         pBot.v_direct_move_goal = pBot.pTripminePickup->v.origin;
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_FLAG_DEFEND;
+         pBot.pBotEnemy = NULL;
+         return TRUE;
+      }
+   }
+
+   if (BotHasTripmine(pBot))
+      return FALSE;
+
+   // urgent flag duties come first
+   if (pBot.wpt_goal_type == WPT_GOAL_FLAG_ESCORT ||
+       pBot.wpt_goal_type == WPT_GOAL_FLAG_RETURN ||
+       pBot.wpt_goal_type == WPT_GOAL_FLAG_GOAL ||
+       pBot.wpt_goal_type == WPT_GOAL_ENEMY)
+      return FALSE;
+
+   edict_t *mine = BotFindTripminePickup(pBot.pEdict, BOT_TRIPMINE_PICKUP_RANGE);
+
+   if (!mine)
+      return FALSE;
+
+   pBot.pTripminePickup = mine;
+   pBot.f_tripmine_pickup_time = gpGlobals->time + BOT_TRIPMINE_PICKUP_TIMEOUT;
+   pBot.b_direct_move = TRUE;
+   pBot.v_direct_move_goal = mine->v.origin;
+   pBot.waypoint_goal = -1;
+   pBot.wpt_goal_type = WPT_GOAL_FLAG_DEFEND;
+   pBot.pBotEnemy = NULL;
+
+   BotTrace(pBot, "ctf: going for trip mine pickup");
+
+   return TRUE;
+}
+
+static qboolean BotCTFSetWaypointGoal(bot_t &pBot, edict_t *target_ent, int goal_type, int flag_flags)
+{
+   edict_t *pEdict = pBot.pEdict;
+
+   // Always keep a direct hone-in goal as fallback: CTF maps often lack waypoint
+   // routes to the flag/base, so waypoint nav alone would stall the bot.
+   pBot.b_direct_move = TRUE;
+   pBot.v_direct_move_goal = target_ent->v.origin;
+
+   // navigation mode 1 = direct only (no waypoint goal), 2 = waypoint only
+   if (bot_ctf_navigation == 1)
+   {
+      pBot.waypoint_goal = -1;
+      pBot.wpt_goal_type = goal_type;
+      pBot.pBotEnemy = NULL;
+      return TRUE;
+   }
+
+   // Prefer the dedicated flag/base waypoint: it sits right at the objective,
+   // so the bot walks all the way up to the flag instead of stopping at whatever
+   // waypoint happens to be closest to it (which made bots circle the flag).
+   int idx = -1;
+   if (flag_flags)
+      idx = WaypointFindGoalWaypointForEntity(target_ent, flag_flags, 400.0f);
+   if (idx == -1)
+      idx = WaypointFindNearest(target_ent->v.origin, pEdict, 4096);
+   if (idx == -1)
+      idx = WaypointFindNearestGoal(pEdict, pBot.curr_waypoint_index, W_FL_FLAG, 0, NULL, 0.0f, NULL);
+   if (idx != -1 && bot_ctf_navigation != 2)
+   {
+      pBot.wpt_goal_type = goal_type;
+      pBot.waypoint_goal = idx;
+      pBot.pBotEnemy = NULL;
+      BotTrace(pBot, "ctf goal: waypoint to %s wpt=%d", BotTraceGoalTypeName(goal_type), idx);
+      return TRUE;
+   }
+   // No waypoint at all: pure direct hone-in
+   pBot.waypoint_goal = -1;
+   pBot.wpt_goal_type = goal_type;
+   pBot.pBotEnemy = NULL;
+   BotTrace(pBot, "ctf goal: direct to %s", BotTraceGoalTypeName(goal_type));
+   return TRUE;
+}
+
+static qboolean BotCheckFlagCTF(bot_t &pBot)
+{
+   edict_t *pEdict = pBot.pEdict;
+   if (!pEdict || !g_is_ctf_map)
+      return FALSE;
+
+   int my_team = BotCTFGetBotTeamNum(pEdict);
+   // Don't do CTF objectives if we don't know our team - prevents chasing wrong flag
+   if (my_team == 0)
+      return FALSE;
+   int enemy_team = 3 - my_team; // 1->2, 2->1
+   edict_t *own_flag = BotCTFFindFlagForTeam(my_team);
+   edict_t *enemy_flag = BotCTFFindFlagForTeam(enemy_team);
+   edict_t *own_base = BotCTFFindBaseForTeam(my_team);
+
+   if (!own_flag && !enemy_flag)
+      return FALSE;
+
+   // Real player carriers (OP4 CTF may leave v.owner set to a non-player entity)
+   edict_t *own_carrier = BotCTFGetFlagCarrier(own_flag);
+   edict_t *enemy_carrier = BotCTFGetFlagCarrier(enemy_flag);
+
+   // Compute carrier state for cap detection - check ALL flags to avoid team-detection bugs
+   qboolean i_have_enemy_flag = FALSE;
+   edict_t *carried_flag = NULL;
+   edict_t *pFlag = NULL;
+   while ((pFlag = UTIL_FindEntityByClassname(pFlag, "item_ctfflag")) != NULL)
+   {
+      if (BotCTFGetFlagCarrier(pFlag) == pEdict)
+      {
+         i_have_enemy_flag = TRUE;
+         carried_flag = pFlag;
+         break;
+      }
+   }
+   // Fallback: bot is very close to enemy flag - likely touching/holding it
+   if (!i_have_enemy_flag && enemy_flag)
+   {
+      float dist = (pEdict->v.origin - enemy_flag->v.origin).Length();
+      if (dist < 60.0f)
+      {
+         i_have_enemy_flag = TRUE;
+         carried_flag = enemy_flag;
+      }
+   }
+
+   // Detect cap transition: was carrying enemy flag last frame, not now = just capped
+   qboolean just_capped = FALSE;
+   if (pBot.b_was_carrying_enemy_flag && !i_have_enemy_flag)
+   {
+      pBot.f_ctf_last_cap_time = gpGlobals->time;
+      just_capped = TRUE;
+      BotTrace(pBot, "ctf: JUST CAPPED, forcing push to enemy base");
+   }
+   pBot.b_was_carrying_enemy_flag = i_have_enemy_flag;
+
+   // PRIORITY 1: Carrying enemy flag -> take it home to cap (robust carrier detection)
+   if (i_have_enemy_flag)
+   {
+      edict_t *cap_ent = own_base ? own_base : own_flag;
+
+      // Retrace the route we took to get the flag (pop waypoints as we reach them)
+      if (pBot.ctf_path_len > 0 && pBot.curr_waypoint_index >= 0)
+      {
+         // If we reached the last recorded waypoint, pop it and aim for the previous one
+         while (pBot.ctf_path_len > 0 && pBot.ctf_path[pBot.ctf_path_len - 1] == pBot.curr_waypoint_index)
+            pBot.ctf_path_len--;
+      }
+
+      // Retrace timeout: if retracing isn't working (waypoint nav failing), give up
+      // after 15 seconds and fall back to waypoint/direct route home.
+      if (pBot.ctf_path_len > 0 && pBot.f_ctf_stuck_time > 0.0f &&
+          gpGlobals->time - pBot.f_ctf_stuck_time > 15.0f)
+      {
+         pBot.ctf_path_len = 0;
+         pBot.f_ctf_stuck_time = 0.0f;
+      }
+
+      if (pBot.ctf_path_len > 0)
+      {
+         // Mark start of retrace for timeout handling
+         if (pBot.f_ctf_stuck_time == 0.0f)
+            pBot.f_ctf_stuck_time = gpGlobals->time;
+
+         int retrace_idx = pBot.ctf_path[pBot.ctf_path_len - 1];
+         pBot.wpt_goal_type = WPT_GOAL_FLAG_GOAL;
+         pBot.waypoint_goal = retrace_idx;
+         pBot.pBotEnemy = NULL;
+         // Use PURE waypoint navigation (no direct move) so we follow the path
+         // around walls instead of walking straight at the waypoint.
+         pBot.b_direct_move = FALSE;
+         BotTrace(pBot, "ctf: CARRYING ENEMY FLAG, retracing path wpt=%d (len=%d)", retrace_idx, pBot.ctf_path_len);
+         return TRUE;
+      }
+
+      if (cap_ent)
+      {
+         pBot.wpt_goal_type = WPT_GOAL_FLAG_GOAL;
+         pBot.pBotEnemy = NULL;
+
+         // Prefer waypoint navigation home (base waypoint sits on capture spot).
+         int idx = WaypointFindGoalWaypointForEntity(cap_ent, W_FL_FLAG_GOAL, 400.0f);
+         if (idx == -1)
+            idx = WaypointFindGoalWaypointForEntity(cap_ent, W_FL_FLAG, 400.0f);
+         if (idx == -1)
+            idx = WaypointFindNearestGoal(pEdict, pBot.curr_waypoint_index, W_FL_FLAG_GOAL, my_team, NULL, 0.0f, NULL);
+         if (idx == -1)
+            idx = WaypointFindNearestGoal(pEdict, pBot.curr_waypoint_index, W_FL_FLAG_GOAL, 0, NULL, 0.0f, NULL);
+         if (idx == -1)
+            idx = WaypointFindNearest(cap_ent->v.origin, pEdict, 4096);
+         if (idx != -1)
+         {
+            pBot.waypoint_goal = idx;
+            pBot.b_direct_move = FALSE;
+            BotTrace(pBot, "ctf: CARRYING ENEMY FLAG, going home via waypoint wpt=%d", idx);
+         }
+         else
+         {
+            pBot.waypoint_goal = -1;
+            pBot.b_direct_move = TRUE;
+            pBot.v_direct_move_goal = cap_ent->v.origin;
+            BotTrace(pBot, "ctf: CARRYING ENEMY FLAG, going home DIRECT");
+         }
+         return TRUE;
+      }
+      return FALSE;
+   }
+
+   // PRIORITY 2: Own flag carried by enemy -> hunt that carrier to recover our flag
+   // Critical when our flag is taken - we MUST get it back before we can score again.
+   if (own_flag && own_carrier && own_carrier != pEdict && IsAlive(own_carrier))
+   {
+      edict_t *carrier = own_carrier;
+      if (BotCTFGetBotTeamNum(carrier) != my_team)
+      {
+         int idx = WaypointFindNearest(carrier->v.origin, pEdict, 4096);
+         if (idx != -1)
+         {
+            pBot.wpt_goal_type = WPT_GOAL_ENEMY;
+            pBot.waypoint_goal = idx;
+            pBot.pBotEnemy = NULL;
+            pBot.b_direct_move = FALSE; // use waypoint nav
+            BotTrace(pBot, "ctf: RECOVER OUR FLAG - hunting enemy carrier via waypoint wpt=%d", idx);
+            return TRUE;
+         }
+         pBot.b_direct_move = TRUE;
+         pBot.v_direct_move_goal = carrier->v.origin;
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_ENEMY;
+         pBot.pBotEnemy = NULL;
+         BotTrace(pBot, "ctf: RECOVER OUR FLAG - hunting enemy carrier DIRECT");
+         return TRUE;
+      }
+   }
+
+   // PRIORITY 3: Own flag dropped away from home -> touch it to return it automatically
+   if (own_flag && !own_carrier && !BotCTFIsFlagAtHome(own_flag, own_base))
+   {
+      // Prefer the flag waypoint of our own team (it is right at the flag)
+      int idx = WaypointFindGoalWaypointForEntity(own_flag, W_FL_FLAG, 400.0f);
+      if (idx == -1)
+         idx = WaypointFindNearestGoal(pEdict, pBot.curr_waypoint_index, W_FL_FLAG, my_team, NULL, 0.0f, NULL);
+      if (idx == -1)
+         idx = WaypointFindNearestGoal(pEdict, pBot.curr_waypoint_index, W_FL_FLAG, 0, NULL, 0.0f, NULL);
+      if (idx == -1)
+         idx = WaypointFindNearest(own_flag->v.origin, pEdict, 4096);
+      if (idx != -1)
+      {
+         pBot.wpt_goal_type = WPT_GOAL_FLAG_RETURN;
+         pBot.waypoint_goal = idx;
+         pBot.pBotEnemy = NULL;
+         pBot.b_direct_move = FALSE; // use waypoint nav
+         BotTrace(pBot, "ctf: returning own flag via waypoint wpt=%d", idx);
+         return TRUE;
+      }
+      pBot.b_direct_move = TRUE;
+      pBot.v_direct_move_goal = own_flag->v.origin;
+      pBot.waypoint_goal = -1;
+      pBot.wpt_goal_type = WPT_GOAL_FLAG_RETURN;
+      BotTrace(pBot, "ctf: returning own flag direct");
+      return TRUE;
+   }
+
+   // PRIORITY 4: Auto-escort: if a human teammate is carrying the enemy flag, follow them
+   if (enemy_flag && enemy_carrier && enemy_carrier != pEdict && IsAlive(enemy_carrier))
+   {
+      edict_t *carrier = enemy_carrier;
+      if (BotCTFGetBotTeamNum(carrier) == my_team &&
+          !(carrier->v.flags & FL_FAKECLIENT)) // human player, not a bot
+      {
+         pBot.b_following = TRUE;
+         pBot.pFollowTarget = carrier;
+         pBot.f_follow_command_time = gpGlobals->time;
+         pBot.ctf_role = 0; // attacker
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_NONE;
+         pBot.b_direct_move = TRUE;
+         pBot.v_direct_move_goal = carrier->v.origin;
+         BotTrace(pBot, "ctf: escorting human flag carrier");
+         return TRUE;
+      }
+   }
+
+   // PRIORITY 5: Enemy flag carried by teammate -> escort (bot teammate)
+   if (enemy_flag && enemy_carrier && enemy_carrier != pEdict && IsAlive(enemy_carrier))
+   {
+      edict_t *carrier = enemy_carrier;
+      if (BotCTFGetBotTeamNum(carrier) == my_team)
+      {
+         int idx = WaypointFindNearest(carrier->v.origin, pEdict, 4096);
+         if (idx != -1)
+         {
+            pBot.wpt_goal_type = WPT_GOAL_FLAG_ESCORT;
+            pBot.waypoint_goal = idx;
+            pBot.b_direct_move = FALSE; // use waypoint nav
+            BotTrace(pBot, "ctf: escorting bot flag carrier via waypoint wpt=%d", idx);
+            return TRUE;
+         }
+         pBot.b_direct_move = TRUE;
+         pBot.v_direct_move_goal = carrier->v.origin;
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_FLAG_ESCORT;
+         BotTrace(pBot, "ctf: escorting bot flag carrier direct");
+         return TRUE;
+      }
+   }
+
+   // PRIORITY 5.5: If a human teammate is present, have at least one bot trail them
+   // to help blaze a path toward objectives (when no higher-priority CTF duty applies).
+   // Never break an explicit/active follow-to-human state. Prefer follower personalities.
+   if (!(pBot.b_following && pBot.pFollowTarget && !(pBot.pFollowTarget->v.flags & FL_FAKECLIENT)))
+   {
+      edict_t *human = NULL;
+      int human_count = 0;
+      for (int i = 1; i <= gpGlobals->maxClients; i++)
+      {
+         edict_t *cl = INDEXENT(i);
+         if (FNullEnt(cl) || cl->free || !(cl->v.flags & FL_CLIENT))
+            continue;
+         if (cl->v.flags & FL_FAKECLIENT)
+            continue;
+         if (!IsAlive(cl))
+            continue;
+         if (BotCTFGetBotTeamNum(cl) != my_team)
+            continue;
+         human_count++;
+         if (!human)
+            human = cl;
+         // prefer nearest human teammate
+         else if ((cl->v.origin - pEdict->v.origin).Length() < (human->v.origin - pEdict->v.origin).Length())
+            human = cl;
+      }
+
+      if (human && human_count > 0)
+      {
+         qboolean someone_trailing = FALSE;
+         qboolean follower_trailing = FALSE;
+         for (int i = 0; i < gpGlobals->maxClients && i < 32; i++)
+         {
+            bot_t &ob = bots[i];
+            if (!ob.is_used || ob.pEdict == pEdict)
+               continue;
+            if (!IsAlive(ob.pEdict))
+               continue;
+            if (BotCTFGetBotTeamNum(ob.pEdict) != my_team)
+               continue;
+            if (ob.b_following && ob.pFollowTarget && !(ob.pFollowTarget->v.flags & FL_FAKECLIENT) && IsAlive(ob.pFollowTarget))
+            {
+               someone_trailing = TRUE;
+               if (ob.personality == PERSONALITY_FOLLOWER)
+                  follower_trailing = TRUE;
+            }
+         }
+
+         float hdist = (human->v.origin - pEdict->v.origin).Length();
+         qboolean should_trail = FALSE;
+         if (pBot.personality == PERSONALITY_FOLLOWER)
+         {
+            // Dedicated escort/squad bot: stick with human unless very close.
+            if (!follower_trailing || hdist > 140.0f)
+               should_trail = (hdist > 140.0f);
+            if (!should_trail && !someone_trailing && hdist > 180.0f)
+               should_trail = TRUE;
+         }
+         else
+         {
+            // Non-follower: help trail only if no one is trailing.
+            if (!someone_trailing && hdist > 180.0f)
+               should_trail = TRUE;
+         }
+
+         if (should_trail)
+         {
+            pBot.b_direct_move = TRUE;
+            pBot.v_direct_move_goal = human->v.origin;
+            pBot.waypoint_goal = -1;
+            pBot.wpt_goal_type = WPT_GOAL_LOCATION;
+            pBot.pBotEnemy = NULL;
+            Vector ang = UTIL_VecToAngles(human->v.origin - pEdict->v.origin);
+            pBot.pEdict->v.ideal_yaw = ang.y;
+            BotFixIdealYaw(pBot.pEdict);
+            return TRUE;
+         }
+      }
+   }
+
+   // PRIORITY 6: Enemy flag available -> go get it ("touch and run, flag to flag").
+   // Own flag emergencies (stolen/dropped) are handled above, so if we reach
+   // here it is safe to attack. Do not leave bots standing at their own flag.
+   if (enemy_flag && !enemy_carrier)
+   {
+      // Aim at the FLAG itself (its origin is where the touch trigger is), not at
+      // the base - the base plinth can sit well above the flag, so a bot standing
+      // on it would never touch the flag.
+      edict_t *target = enemy_flag;
+
+      // Record the route we're taking so we can retrace it home with the flag
+      if (pBot.curr_waypoint_index >= 0 && pBot.curr_waypoint_index != pBot.ctf_path[pBot.ctf_path_len > 0 ? pBot.ctf_path_len - 1 : 0])
+      {
+         if (pBot.ctf_path_len < 16)
+         {
+            pBot.ctf_path[pBot.ctf_path_len++] = pBot.curr_waypoint_index;
+         }
+         else
+         {
+            // shift out oldest
+            for (int k = 0; k < 15; k++)
+               pBot.ctf_path[k] = pBot.ctf_path[k + 1];
+            pBot.ctf_path[15] = pBot.curr_waypoint_index;
+         }
+      }
+
+      return BotCTFSetWaypointGoal(pBot, target, WPT_GOAL_FLAG, W_FL_FLAG);
+   }
+
+   // PRIORITY 7: Post-cap push: just capped - force target enemy base so we cap again
+   if (just_capped || (pBot.f_ctf_last_cap_time > 0.0f && gpGlobals->time - pBot.f_ctf_last_cap_time < 5.0f))
+   {
+      // Start a fresh attack run; clear old retrace path.
+      pBot.ctf_path_len = 0;
+      pBot.f_ctf_stuck_time = 0.0f;
+
+      // Enemy flag is either at enemy base (respawned) or being carried by teammate
+      edict_t *target = NULL;
+      if (enemy_flag && enemy_carrier && enemy_carrier != pEdict && IsAlive(enemy_carrier))
+      {
+         // Teammate carrying enemy flag - escort them home
+         target = enemy_carrier;
+         BotTrace(pBot, "ctf: post-cap push to TEAMMATE CARRIER");
+      }
+      else
+      {
+         target = BotCTFFindBaseForTeam(enemy_team);
+         if (!target)
+            target = enemy_flag;
+         BotTrace(pBot, "ctf: post-cap push to enemy base/target");
+      }
+      if (target)
+      {
+         pBot.b_direct_move = TRUE;
+         pBot.v_direct_move_goal = target->v.origin;
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_FLAG;
+         pBot.pBotEnemy = NULL;
+         return TRUE;
+      }
+   }
+
+   return FALSE;
+}
+
+static qboolean BotCheckFollowGoal(bot_t &pBot)
+{
+   pBot.b_direct_move = FALSE;
+
+   // Honor jk_botti_follow_mode cvar:
+   // 0 = follow completely off (manual control only)
+   // 1 = follow when NOT carrying enemy flag (default)
+   // 2 = follow always
+   float follow_mode = CVAR_GET_FLOAT("jk_botti_follow_mode");
+   if (follow_mode == 0.0f)
+      return FALSE;
+
+   // If follow mode is 1, suppress follow when bot is carrying enemy flag
+   if (follow_mode == 1.0f && g_is_ctf_map)
+   {
+      edict_t *pEdict = pBot.pEdict;
+      int my_team = BotCTFGetBotTeamNum(pEdict);
+      if (my_team == 1 || my_team == 2)
+      {
+         edict_t *enemy_flag = BotCTFFindFlagForTeam((my_team == 1) ? 2 : 1);
+         edict_t *own_flag = BotCTFFindFlagForTeam(my_team);
+         edict_t *own_carrier = BotCTFGetFlagCarrier(own_flag);
+         // If this bot carries the enemy flag, don't auto-follow
+         if (own_carrier == pEdict)
+            return FALSE;
+      }
+   }
+   
+   if (!pBot.b_following || !pBot.pFollowTarget)
+      return FALSE;
+   edict_t *target = pBot.pFollowTarget;
+   if (FNullEnt(target) || target->free || !IsAlive(target))
+   {
+      pBot.b_following = FALSE;
+      pBot.pFollowTarget = NULL;
+      pBot.b_direct_move = FALSE;
+      return FALSE;
+   }
+   // stop following if commander left server? basic validity handled above
+
+   float dist = (target->v.origin - pBot.pEdict->v.origin).Length();
+   float target_speed = target->v.velocity.Length();
+   float stop_dist = (target_speed > 60.0f) ? 96.0f : 160.0f;
+
+   // Keep facing/follow intent updated even when close.
+   Vector ang = UTIL_VecToAngles(target->v.origin - pBot.pEdict->v.origin);
+   pBot.pEdict->v.ideal_yaw = ang.y;
+   BotFixIdealYaw(pBot.pEdict);
+
+   if (dist < stop_dist)
+   {
+      // Close enough: hold near target but keep follow state active.
+      pBot.waypoint_goal = -1;
+      pBot.wpt_goal_type = WPT_GOAL_LOCATION;
+      pBot.b_direct_move = FALSE;
+      pBot.pTrackSoundEdict = NULL;
+      pBot.f_track_sound_time = -1;
+      return TRUE;
+   }
+
+   // Prefer waypoint navigation to a waypoint near the target for better pathing.
+   // Use a broad search near the target's current position (no flag filter).
+   int idx = WaypointFindNearestGoal(target->v.origin, pBot.pEdict, 4096.0f, 0);
+   if (idx == -1)
+      idx = WaypointFindNearest(target->v.origin, pBot.pEdict, 4096);
+
+   if (idx != -1)
+   {
+      pBot.wpt_goal_type = WPT_GOAL_LOCATION;
+      pBot.waypoint_goal = idx;
+      pBot.pTrackSoundEdict = NULL;
+      pBot.f_track_sound_time = -1;
+      pBot.b_direct_move = FALSE; // use waypoint nav/pathfinding
+      return TRUE;
+   }
+
+   // Fallback: no waypoint near target, direct hone-in (keeps trying to follow).
+   pBot.waypoint_goal = -1;
+   pBot.wpt_goal_type = WPT_GOAL_LOCATION;
+   pBot.b_direct_move = TRUE;
+   pBot.v_direct_move_goal = target->v.origin;
+   pBot.pTrackSoundEdict = NULL;
+   pBot.f_track_sound_time = -1;
+   return TRUE;
+}
+
+void BotFindWaypointGoal( bot_t &pBot )
 {
    int index = -1;
+   pBot.b_direct_move = FALSE;
+
+   // If this bot is carrying the enemy flag, always prioritize capping (CTF) over follow.
+   // Save follow state before cap logic takes over, so we can preserve it after the flag is dropped.
+   qboolean was_following = pBot.b_following;
+
+   if (g_is_ctf_map)
+   {
+      edict_t *pEdict = pBot.pEdict;
+      int my_team = BotCTFGetBotTeamNum(pEdict);
+      int enemy_team = (my_team == 1) ? 2 : 1;
+      edict_t *ef = NULL, *p = NULL;
+      while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+      {
+         if (BotCTFGetFlagTeamNum(p) == enemy_team) { ef = p; break; }
+      }
+      if (ef && ef->v.owner == pEdict)
+      {
+         if (BotCheckFlagCTF(pBot))
+         {
+            // Preserve follow state across the flag-carry transition.
+            // If we were following before carrying the flag, re-enable follow now
+            // that the cap route is set and the bot is no longer holding the flag.
+            if (was_following)
+               pBot.b_following = TRUE;
+            return;
+         }
+      }
+   }
+
+   // Commanded follow takes priority (escort/VIP squad) unless capping as carrier above.
+   // But allow quick flag "lunges" while following so bots don't walk past objectives.
+   if (g_is_ctf_map && pBot.b_following && pBot.pFollowTarget && IsAlive(pBot.pFollowTarget))
+   {
+      int my_team = BotCTFGetBotTeamNum(pBot.pEdict);
+      if (my_team == 1 || my_team == 2)
+      {
+         int enemy_team = (my_team == 1) ? 2 : 1;
+         edict_t *own_flag = BotCTFFindFlagForTeam(my_team);
+         edict_t *enemy_flag = BotCTFFindFlagForTeam(enemy_team);
+         edict_t *own_base = BotCTFFindBaseForTeam(my_team);
+         edict_t *own_carrier = BotCTFGetFlagCarrier(own_flag);
+         edict_t *enemy_carrier = BotCTFGetFlagCarrier(enemy_flag);
+
+         // Return our dropped flag if it's right there.
+         if (own_flag && !own_carrier && !BotCTFIsFlagAtHome(own_flag, own_base))
+         {
+            float d = (own_flag->v.origin - pBot.pEdict->v.origin).Length();
+            if (d < 260.0f)
+            {
+               if (BotCheckFlagCTF(pBot))
+                  return;
+            }
+         }
+
+         // Grab nearby free enemy flag instead of walking past it.
+         if (enemy_flag && !enemy_carrier)
+         {
+            float d = (enemy_flag->v.origin - pBot.pEdict->v.origin).Length();
+            if (d < 260.0f)
+            {
+               if (BotCheckFlagCTF(pBot))
+                  return;
+            }
+         }
+      }
+   }
+
+   if (BotCheckFollowGoal(pBot))
+      return;
+
+   // Grab a trip mine that is lying around (OP4). Urgent flag duties are
+   // skipped, so this never keeps a bot from doing its objective.
+   if (BotCTFGoForTripmine(pBot))
+      return;
+
+   // CTF objectives (simple HPB-like awareness)
+   if (g_is_ctf_map && BotCheckFlagCTF(pBot))
+      return;
 
    // look for health if we're pretty dead
    if (BotFindWaypointGoalCriticalHealth(pBot))
@@ -1047,16 +2083,51 @@ static qboolean BotHeadTowardWaypointFindNextRoute(bot_t &pBot, qboolean waypoin
 
       if (i != WAYPOINT_UNREACHABLE)  // can we get to the goal from here?
       {
-         waypoint_found = TRUE;
+         // Auto-avoid known bad ladder approaches: don't route into them, force replan.
+         if (BotIsBadLadderWaypoint(pBot, i))
+         {
+            BotTrace(pBot, "ladder: avoiding bad route wpt=%d -> %d goal=%d",
+               pBot.curr_waypoint_index, i, pBot.waypoint_goal);
+            // Keep goal (esp. CTF flag routes) but back off and retry after short cooldown.
+            pBot.curr_waypoint_index = -1;
+            pBot.prev_waypoint_index[0] = i; // discourage immediate reselection
+            pBot.f_waypoint_time = 0.0f;
+            pBot.f_look_for_waypoint_time = gpGlobals->time + 1.0f;
+            if (pBot.wpt_goal_type != WPT_GOAL_FLAG)
+               pBot.f_waypoint_goal_time = gpGlobals->time + 1.0f;
+         }
+         else
+         {
+            waypoint_found = TRUE;
 
-         // save current waypoint origin before switching (for narrow path steering)
-         if (pBot.curr_waypoint_index >= 0)
-            pBot.v_prev_waypoint_origin = waypoints[pBot.curr_waypoint_index].origin;
+            // save current waypoint origin before switching (for narrow path steering)
+            if (pBot.curr_waypoint_index >= 0)
+            {
+               pBot.v_prev_waypoint_origin = waypoints[pBot.curr_waypoint_index].origin;
 
-         pBot.curr_waypoint_index = i;
-         pBot.waypoint_origin = waypoints[i].origin;
+               // Record path while attacking enemy flag so we can retrace it back home.
+               if (g_is_ctf_map && pBot.wpt_goal_type == WPT_GOAL_FLAG && !pBot.b_was_carrying_enemy_flag)
+               {
+                  int last = (pBot.ctf_path_len > 0) ? pBot.ctf_path[pBot.ctf_path_len - 1] : -1;
+                  if (pBot.curr_waypoint_index != last)
+                  {
+                     if (pBot.ctf_path_len < 16)
+                        pBot.ctf_path[pBot.ctf_path_len++] = pBot.curr_waypoint_index;
+                     else
+                     {
+                        for (int k = 0; k < 15; k++)
+                           pBot.ctf_path[k] = pBot.ctf_path[k + 1];
+                        pBot.ctf_path[15] = pBot.curr_waypoint_index;
+                     }
+                  }
+               }
+            }
 
-         pBot.f_waypoint_time = gpGlobals->time;
+            pBot.curr_waypoint_index = i;
+            pBot.waypoint_origin = waypoints[i].origin;
+
+            pBot.f_waypoint_time = gpGlobals->time;
+         }
       }
    }
 
@@ -1098,6 +2169,13 @@ static void BotHeadTowardWaypoint_CheckTimeout( bot_t &pBot )
    {
       if (pBot.curr_waypoint_index != -1 || pBot.waypoint_goal != -1)
          BotTrace(pBot, "nav timeout: wpt=%d goal=%d", pBot.curr_waypoint_index, pBot.waypoint_goal);
+      // Ladder approach timeout: likely wrong side/backside, avoid this ladder waypoint for a while.
+      if (pBot.curr_waypoint_index >= 0 && pBot.curr_waypoint_index < num_waypoints &&
+          (waypoints[pBot.curr_waypoint_index].flags & W_FL_LADDER) && !pBot.b_on_ladder)
+      {
+         BotMarkBadLadderWaypoint(pBot, pBot.curr_waypoint_index, 12.0f);
+         pBot.f_end_use_ladder_time = gpGlobals->time + 4.0f;
+      }
 
       pBot.curr_waypoint_index = -1;  // forget about this waypoint
       pBot.waypoint_goal = -1;  // also forget about a goal
@@ -1148,19 +2226,34 @@ static void BotHeadTowardWaypoint_DetectLadder( bot_t &pBot )
 {
    edict_t *pEdict = pBot.pEdict;
 
-   // check if the next waypoint is on a ladder AND
-   // the bot it not currently on a ladder...
+   if (pBot.curr_waypoint_index < 0 || pBot.curr_waypoint_index >= num_waypoints)
+   {
+      pBot.waypoint_top_of_ladder = FALSE;
+      pBot.ladder_approach_wpt = -1;
+      pBot.f_ladder_approach_start = 0.0f;
+      return;
+   }
+
+   // Simple ladder handling: track top-of-ladder case but avoid "overthinking" with
+   // aggressive re-routing/marking/probing that can cause churn on ladder-heavy maps.
+   // Let normal waypoint nav + ladder movement and breadcrumb/autowaypoint learning work.
    if ((waypoints[pBot.curr_waypoint_index].flags & W_FL_LADDER) && !pBot.b_on_ladder)
    {
-      // if it's origin is lower than the bot...
+      // if ladder waypoint is below bot, mark top-of-ladder so we can approach correctly
       if (waypoints[pBot.curr_waypoint_index].origin.z < pEdict->v.origin.z)
-      {
          pBot.waypoint_top_of_ladder = TRUE;
-      }
+      else
+         pBot.waypoint_top_of_ladder = FALSE;
+
+      // reset any stale approach tracking
+      pBot.ladder_approach_wpt = -1;
+      pBot.f_ladder_approach_start = 0.0f;
    }
    else
    {
       pBot.waypoint_top_of_ladder = FALSE;
+      pBot.ladder_approach_wpt = -1;
+      pBot.f_ladder_approach_start = 0.0f;
    }
 }
 
@@ -1338,12 +2431,14 @@ static void BotOnLadderFindWall_InitializeAngles( edict_t *pEdict, int curr_wayp
    search_angles[0] = 0.0f;
 
    // add special case to angles, check towards next waypoint
-   if(curr_waypoint_index != -1)
+   if(curr_waypoint_index >= 0 && curr_waypoint_index < num_waypoints)
    {
       Vector v_dir = waypoints[curr_waypoint_index].origin - pEdict->v.origin;
-      Vector v_to_wp = UTIL_VecToAngles(v_dir);
-
-      search_angles[0] = v_to_wp.y * search_dir;
+      if (v_dir.Length() > 1.0f)
+      {
+         Vector v_to_wp = UTIL_VecToAngles(v_dir);
+         search_angles[0] = v_to_wp.y * search_dir;
+      }
    }
 
    if(search_angles[0] == 0.0f)
@@ -1471,10 +2566,28 @@ static void BotOnLadderMove(bot_t &pBot, float moved_distance)
          BotTrace(pBot, "ladder: stuck, down->up wpt=%d", pBot.curr_waypoint_index);
       }
    }
-   else  // the bot hasn't picked a direction yet, try going up...
+   else  // the bot hasn't picked a direction yet
    {
-      pEdict->v.v_angle.x = -60;  // look upwards
-      pBot.ladder_dir = LADDER_UP;
+      // Prefer direction toward current waypoint (helps descending ladders).
+      if (pBot.curr_waypoint_index != -1 && pBot.curr_waypoint_index < num_waypoints)
+      {
+         float dz = waypoints[pBot.curr_waypoint_index].origin.z - pEdict->v.origin.z;
+         if (dz < -16.0f)
+         {
+            pEdict->v.v_angle.x = 60;  // look downwards
+            pBot.ladder_dir = LADDER_DOWN;
+         }
+         else
+         {
+            pEdict->v.v_angle.x = -60;  // look upwards
+            pBot.ladder_dir = LADDER_UP;
+         }
+      }
+      else
+      {
+         pEdict->v.v_angle.x = -60;  // look upwards
+         pBot.ladder_dir = LADDER_UP;
+      }
    }
 
    // move forward (i.e. in the direction the bot is looking, up or down)

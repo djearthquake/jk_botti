@@ -67,6 +67,19 @@ void BotLogoInit(void)
 }
 
 
+static qboolean BotNameAlreadyLoaded(const char *name)
+{
+   int i;
+
+   for (i = 0; i < number_names; i++)
+   {
+      if (stricmp(bot_names[i], name) == 0)
+         return TRUE;
+   }
+
+   return FALSE;
+}
+
 void BotNameInit( void )
 {
    FILE *bot_name_fp;
@@ -95,7 +108,9 @@ void BotNameInit( void )
 
          bot_name_sanitize(name_buffer);
 
-         if (name_buffer[0] != 0)
+         // Keep the name list unique; duplicate lines just waste slots and
+         // cause HLDS to append "(1)" tags when both entries are drawn.
+         if (name_buffer[0] != 0 && !BotNameAlreadyLoaded(name_buffer))
          {
             safe_strcopy(bot_names[number_names], sizeof(bot_names[number_names]), name_buffer);
 

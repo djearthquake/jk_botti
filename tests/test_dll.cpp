@@ -87,6 +87,13 @@ bool unhook_sendto_function(void) { return true; }
 
 // bot_config_init.cpp functions
 void BotNameInit(void) {}
+void BotNameBagReset(void) {}
+void BotCTFResetFlagTeams(void) {}
+void WaypointSetCellSize(float) {}
+void WaypointGenerateThink(void) {}
+qboolean WaypointGenerateActive(void) { return FALSE; }
+qboolean WaypointFileExists(void) { return FALSE; }
+qboolean WaypointGenerateStart(void) { return FALSE; }
 void BotLogoInit(void) {}
 
 // bot.cpp functions

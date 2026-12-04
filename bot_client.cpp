@@ -268,14 +268,46 @@ void BotClient_Valve_WeaponPickup(void *p, int bot_index)
 void BotClient_Valve_ItemPickup(void *p, int bot_index)
 {
    char itemname[64];
+   bot_t &pBot = bots[bot_index];
 
    safe_strcopy(itemname, sizeof(itemname), (char *)p);
 
    if (strcmp(itemname, "item_longjump") == 0)
    {
-      bots[bot_index].b_longjump = TRUE;
-      bots[bot_index].f_combat_longjump = gpGlobals->time + 0.2;
-      bots[bot_index].b_combat_longjump = FALSE;
+      pBot.b_longjump = TRUE;
+      pBot.f_combat_longjump = gpGlobals->time + 0.2;
+      pBot.b_combat_longjump = FALSE;
+      // also counts as CTF longjump powerup in OP4 CTF
+      pBot.ctf_powerup = BOT_CTF_POWERUP_LONGJUMP;
+      pBot.f_ctf_powerup_time = gpGlobals->time;
+   }
+   else if (strcmp(itemname, "item_ctflongjump") == 0)
+   {
+      pBot.b_longjump = TRUE;
+      pBot.f_combat_longjump = gpGlobals->time + 0.2;
+      pBot.b_combat_longjump = FALSE;
+      pBot.ctf_powerup = BOT_CTF_POWERUP_LONGJUMP;
+      pBot.f_ctf_powerup_time = gpGlobals->time;
+   }
+   else if (strcmp(itemname, "item_ctfaccelerator") == 0)
+   {
+      pBot.ctf_powerup = BOT_CTF_POWERUP_ACCELERATOR;
+      pBot.f_ctf_powerup_time = gpGlobals->time;
+   }
+   else if (strcmp(itemname, "item_ctfbackpack") == 0)
+   {
+      pBot.ctf_powerup = BOT_CTF_POWERUP_BACKPACK;
+      pBot.f_ctf_powerup_time = gpGlobals->time;
+   }
+   else if (strcmp(itemname, "item_ctfregeneration") == 0)
+   {
+      pBot.ctf_powerup = BOT_CTF_POWERUP_REGENERATION;
+      pBot.f_ctf_powerup_time = gpGlobals->time;
+   }
+   else if (strcmp(itemname, "item_ctfportablehev") == 0)
+   {
+      pBot.ctf_powerup = BOT_CTF_POWERUP_PORTABLEHEV;
+      pBot.f_ctf_powerup_time = gpGlobals->time;
    }
 }
 

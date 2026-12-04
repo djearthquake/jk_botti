@@ -37,6 +37,12 @@ void BotShootAtEnemy( bot_t &pBot );
 qboolean BotShootTripmine( bot_t &pBot );
 qboolean BotDetonateSatchel( bot_t &pBot );
 
+// trip mine support (OP4)
+int BotGetTripmineWeaponId(void);
+qboolean BotHasTripmine( bot_t &pBot );
+edict_t *BotFindTripminePickup( edict_t *pEdict, float radius );
+qboolean BotDeployTripmine( bot_t &pBot );
+
 // bot_models.cpp:
 void LoadBotModels(void);
 

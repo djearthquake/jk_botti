@@ -23,6 +23,10 @@
 #include "bot_query_hook.h"
 #include "bot_trace.h"
 
+extern qboolean is_team_play;
+extern qboolean bot_join_after_player;
+extern qboolean g_is_ctf_map;
+
 extern char g_argv[1024*3];
 extern char g_arg1[1024];
 extern char g_arg2[1024];
@@ -34,6 +38,230 @@ extern qboolean g_path_waypoint_enable;
 extern qboolean g_waypoint_updated;
 extern int num_waypoints;  // number of waypoints currently in use
 extern WAYPOINT waypoints[MAX_WAYPOINTS];
+extern bot_weapon_t weapon_defs[MAX_WEAPONS];
+
+extern int BotCTFGetBotTeamNum(edict_t *pEdict);
+
+extern edict_t *BotCTFFindFlagForTeam(int team_num); // forward not available here; use local logic via nav helpers not exported
+extern edict_t *BotCTFFindBaseForTeam(int team_num);
+
+#define BOTMENU_NONE 0
+#define BOTMENU_MAIN 1
+static int g_botmenu_state[33] = {0};
+
+static qboolean BotMenu_SameTeam(edict_t *pEntity, bot_t &pBot)
+{
+   if (!pEntity || !pBot.pEdict)
+      return FALSE;
+   if (!is_team_play)
+      return TRUE;
+   if (g_is_ctf_map)
+   {
+      int t = (int)pEntity->v.team;
+      int bt = (int)pBot.pEdict->v.team;
+      if (t >= 1 && t <= 2 && bt >= 1 && bt <= 2)
+         return (t == bt);
+   }
+   char bteam[32]={0}, steam[32]={0};
+   UTIL_GetTeam(pBot.pEdict, bteam, sizeof(bteam));
+   UTIL_GetTeam(pEntity, steam, sizeof(steam));
+   if (bteam[0] && steam[0] && stricmp(bteam, steam) != 0)
+      return FALSE;
+   return TRUE;
+}
+
+static void BotMenu_ApplyFollow(edict_t *pEntity, qboolean follow)
+{
+   if (!pEntity || FNullEnt(pEntity))
+      return;
+   const char *speaker_name = STRING(pEntity->v.netname);
+   if (!speaker_name) speaker_name = "boss";
+   int assigned = 0;
+   qboolean any_stopped = FALSE;
+
+   for (int i = 0; i < 32; i++)
+   {
+      bot_t &pBot = bots[i];
+      if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+         continue;
+      if (!BotMenu_SameTeam(pEntity, pBot))
+         continue;
+
+      if (follow)
+      {
+         pBot.b_following = TRUE;
+         pBot.pFollowTarget = pEntity;
+         pBot.f_follow_command_time = gpGlobals->time;
+         pBot.ctf_role = 0; // attackers when following/orders
+         assigned++;
+      }
+      else
+      {
+         if (pBot.b_following && pBot.pFollowTarget == pEntity)
+         {
+            pBot.b_following = FALSE;
+            pBot.pFollowTarget = NULL;
+            any_stopped = TRUE;
+         }
+      }
+   }
+
+   if (follow)
+   {
+      if (assigned > 0)
+         UTIL_ConsolePrintf("jk_botti: %d bot(s) following \"%s\" (menu)", assigned, speaker_name);
+      else
+         UTIL_ConsolePrintf("jk_botti: no eligible bots to follow \"%s\" (menu)", speaker_name);
+      ClientPrint(pEntity, HUD_PRINTTALK, "[jk_botti] Team: follow me\n");
+   }
+   else if (any_stopped)
+   {
+      UTIL_ConsolePrintf("bots will no longer follow (menu)");
+      ClientPrint(pEntity, HUD_PRINTTALK, "[jk_botti] Team: stop following\n");
+   }
+}
+
+static void BotMenu_ApplyStorm(edict_t *pEntity)
+{
+   if (!pEntity || FNullEnt(pEntity))
+      return;
+   int assigned = 0;
+   for (int i = 0; i < 32; i++)
+   {
+      bot_t &pBot = bots[i];
+      if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+         continue;
+      if (!BotMenu_SameTeam(pEntity, pBot))
+         continue;
+      pBot.b_following = FALSE;
+      pBot.pFollowTarget = NULL;
+      pBot.ctf_role = 0; // attacker - storm enemy flag
+      pBot.waypoint_goal = -1;
+      pBot.wpt_goal_type = WPT_GOAL_NONE;
+      pBot.b_direct_move = FALSE;
+      assigned++;
+   }
+   UTIL_ConsolePrintf("jk_botti: storm order -> %d bot(s) attacking (menu)", assigned);
+   ClientPrint(pEntity, HUD_PRINTTALK, "[jk_botti] Team: storm the enemy flag!\n");
+}
+
+static void BotMenu_ApplyFallback(edict_t *pEntity)
+{
+   if (!pEntity || FNullEnt(pEntity))
+      return;
+   int assigned = 0;
+   for (int i = 0; i < 32; i++)
+   {
+      bot_t &pBot = bots[i];
+      if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+         continue;
+      if (!BotMenu_SameTeam(pEntity, pBot))
+         continue;
+      pBot.b_following = FALSE;
+      pBot.pFollowTarget = NULL;
+      pBot.ctf_role = 1; // defender/camp - fall back to base
+      pBot.waypoint_goal = -1;
+      pBot.wpt_goal_type = WPT_GOAL_NONE;
+      pBot.b_direct_move = FALSE;
+      assigned++;
+   }
+   UTIL_ConsolePrintf("jk_botti: fallback order -> %d bot(s) defending (menu)", assigned);
+   ClientPrint(pEntity, HUD_PRINTTALK, "[jk_botti] Team: fall back and defend!\n");
+}
+
+static void BotMenu_ApplyHold(edict_t *pEntity)
+{
+   if (!pEntity || FNullEnt(pEntity))
+      return;
+   int assigned = 0;
+   for (int i = 0; i < 32; i++)
+   {
+      bot_t &pBot = bots[i];
+      if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+         continue;
+      if (!BotMenu_SameTeam(pEntity, pBot))
+         continue;
+      pBot.b_following = FALSE;
+      pBot.pFollowTarget = NULL;
+      pBot.waypoint_goal = -1;
+      pBot.wpt_goal_type = WPT_GOAL_NONE;
+      pBot.b_direct_move = FALSE;
+      pBot.f_pause_time = gpGlobals->time + 5.0f;
+      assigned++;
+   }
+   UTIL_ConsolePrintf("jk_botti: hold order -> %d bot(s) (menu)", assigned);
+   ClientPrint(pEntity, HUD_PRINTTALK, "[jk_botti] Team: hold position\n");
+}
+
+static void BotMenu_ShowMain(edict_t *pEntity)
+{
+   if (!pEntity || FNullEnt(pEntity) || (pEntity->v.flags & FL_FAKECLIENT))
+      return;
+
+   int idx = ENTINDEX(pEntity);
+   if (idx < 1 || idx > 32)
+      return;
+
+   // HL1 ShowMenu: keys bitmask, display time, multipart flag, text
+   const char *menu =
+      "JK_Botti Command Menu\n"
+      "\n"
+      "1. Follow me\n"
+      "\n"
+      "2. Stop following\n"
+      "\n"
+      "3. Storm enemy flag\n"
+      "\n"
+      "4. Fall back / defend base\n"
+      "\n"
+      "5. Hold position\n"
+      "\n"
+      "0. Exit\n";
+
+   // slots: 1,2,3,4,5,0 -> bits 0,1,2,3,4,9
+   int slots = (1<<0) | (1<<1) | (1<<2) | (1<<3) | (1<<4) | (1<<9);
+
+   static int gmsgShowMenu = 0;
+   if (!gmsgShowMenu)
+      gmsgShowMenu = GET_USER_MSG_ID(PLID, "ShowMenu", NULL);
+   if (!gmsgShowMenu)
+      return;
+
+   MESSAGE_BEGIN(MSG_ONE, gmsgShowMenu, NULL, pEntity);
+   WRITE_SHORT(slots);
+   WRITE_CHAR((char)-1); // display until selection/timeout
+   WRITE_BYTE(0);
+   WRITE_STRING(menu);
+   MESSAGE_END();
+
+   g_botmenu_state[idx] = BOTMENU_MAIN;
+}
+
+static qboolean BotMenu_HandleSelect(edict_t *pEntity, int selection)
+{
+   if (!pEntity || FNullEnt(pEntity) || (pEntity->v.flags & FL_FAKECLIENT))
+      return FALSE;
+
+   int idx = ENTINDEX(pEntity);
+   if (idx < 1 || idx > 32)
+      return FALSE;
+   if (g_botmenu_state[idx] != BOTMENU_MAIN)
+      return FALSE;
+
+   g_botmenu_state[idx] = BOTMENU_NONE;
+
+   switch (selection)
+   {
+      case 1: BotMenu_ApplyFollow(pEntity, TRUE); return TRUE;
+      case 2: BotMenu_ApplyFollow(pEntity, FALSE); return TRUE;
+      case 3: BotMenu_ApplyStorm(pEntity); return TRUE;
+      case 4: BotMenu_ApplyFallback(pEntity); return TRUE;
+      case 5: BotMenu_ApplyHold(pEntity); return TRUE;
+      case 0:
+      default:
+         return TRUE;
+   }
+}
 extern float wp_display_time[MAX_WAYPOINTS];
 extern bot_t bots[32];
 extern qboolean b_observer_mode;
@@ -173,6 +401,8 @@ static void set_bool_toggle(int *value, const char *arg1,
       *value = atoi(arg1) ? TRUE : FALSE;
    printfunc(PRINTFUNC_INFO, pfarg, *value ? enabled_msg : disabled_msg);
 }
+
+static void BotSayResponse(bot_t &pBot, const char *text);
 
 static void set_percent_value(const char *name, int *value, const char *arg1,
    char *msg, size_t msgsize,
@@ -556,6 +786,22 @@ static qboolean ProcessCommand(const int cmdtype, const printfunc_t printfunc, v
       // only add bots if max_bots not reached
       if(max_bots == -1 || UTIL_GetClientCount() < max_bots)
       {
+         // If bot_join_after_player is set and no humans present, defer cfg-spawned bots
+         // (they'll be created by auto-management once a human joins, if min/max allow).
+         if (cmdtype == CFGCMD_TYPE && (bot_join_after_player || CVAR_GET_FLOAT("bot_join_after_player") > 0.0f))
+         {
+            int client_count = UTIL_GetClientCount();
+            int bot_count = UTIL_GetBotCount();
+            if (client_count - bot_count == 0)
+            {
+               // keep cfg_bot_index recorded for later use, but don't create now
+               if(cmdtype == CFGCMD_TYPE)
+                  bot_cfg_pause_time = gpGlobals->time + 0.5;
+               bot_check_time = gpGlobals->time + 1.0;
+               return TRUE;
+            }
+         }
+
          BotCreate(skin, name, skill, top_color, bottom_color, cfg_bot_index);
 
          if(cmdtype == CFGCMD_TYPE)
@@ -839,6 +1085,10 @@ static qboolean ProcessCommand(const int cmdtype, const printfunc_t printfunc, v
 
          if ((min_bots < 0) || (min_bots > 31))
             min_bots = -1;
+
+         char buf[16];
+         safevoid_snprintf(buf, sizeof(buf), "%d", min_bots);
+         CVAR_SET_STRING("min_bots", buf);
       }
 
       safevoid_snprintf(msg, sizeof(msg), "min_bots is set to %d\n", min_bots);
@@ -854,6 +1104,10 @@ static qboolean ProcessCommand(const int cmdtype, const printfunc_t printfunc, v
 
          if ((max_bots < 0) || (max_bots > 31))
             max_bots = -1;
+
+         char buf[16];
+         safevoid_snprintf(buf, sizeof(buf), "%d", max_bots);
+         CVAR_SET_STRING("max_bots", buf);
       }
 
       safevoid_snprintf(msg, sizeof(msg), "max_bots is set to %d\n", max_bots);
@@ -915,21 +1169,575 @@ static qboolean ProcessCommand(const int cmdtype, const printfunc_t printfunc, v
    else if (FStrEq(pcmd, "bot_join_after_player"))
    {
       set_bool_toggle(&bot_join_after_player, arg1, "bot_join_after_player ENABLED\n", "bot_join_after_player DISABLED\n", printfunc, arg);
+      CVAR_SET_STRING("bot_join_after_player", bot_join_after_player ? "1" : "0");
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "waypoint_save") || FStrEq(pcmd, "wp_save"))
+   {
+      char msg[128];
+      WaypointSave();
+      safevoid_snprintf(msg, sizeof(msg), "jk_botti: waypoints saved (%d)\n", num_waypoints);
+      printfunc(PRINTFUNC_INFO, arg, msg);
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "waypoint_clear") || FStrEq(pcmd, "wp_clear"))
+   {
+      WaypointClear();
+      printfunc(PRINTFUNC_INFO, arg, "jk_botti: waypoints cleared\n");
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "waypoint_generate") || FStrEq(pcmd, "wp_gen"))
+   {
+      char msg[128];
+      if (WaypointGenerateActive())
+      {
+         safevoid_snprintf(msg, sizeof(msg), "jk_botti: waypoint generation already running (%d added)\n",
+            WaypointGenerateAdded());
+         printfunc(PRINTFUNC_INFO, arg, msg);
+         return TRUE;
+      }
+      if (WaypointGenerateStart())
+         safevoid_snprintf(msg, sizeof(msg), "jk_botti: waypoint generation started\n");
+      else
+         safevoid_snprintf(msg, sizeof(msg), "jk_botti: waypoint generation failed to start\n");
+      printfunc(PRINTFUNC_INFO, arg, msg);
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "waypoint_count") || FStrEq(pcmd, "wp_count"))
+   {
+      char msg[128];
+      safevoid_snprintf(msg, sizeof(msg), "jk_botti: %d waypoints loaded\n", num_waypoints);
+      printfunc(PRINTFUNC_INFO, arg, msg);
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "waypoint_add") || FStrEq(pcmd, "wp_add"))
+   {
+      // add a waypoint at the given bot's current position
+      char msg[128];
+      int idx = atoi(arg1 ? arg1 : "0");
+      if (idx < 0 || idx > 31 || !bots[idx].is_used || !bots[idx].pEdict)
+      {
+         safevoid_snprintf(msg, sizeof(msg), "jk_botti: waypoint_add: invalid bot index %d\n", idx);
+         printfunc(PRINTFUNC_INFO, arg, msg);
+         return TRUE;
+      }
+      WaypointAddAt(bots[idx].pEdict);
+      safevoid_snprintf(msg, sizeof(msg), "jk_botti: waypoint added at bot %d (%d total)\n", idx, num_waypoints);
+      printfunc(PRINTFUNC_INFO, arg, msg);
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "botsay") || FStrEq(pcmd, "botcmd"))
+   {
+      // jk_botti botcmd <botindex> <command> [arg]  - send a raw command to a bot (debug)
+      char msg[256];
+      int idx = atoi(arg1 ? arg1 : "0");
+      if (idx < 0 || idx > 31 || !bots[idx].is_used || !bots[idx].pEdict)
+      {
+         safevoid_snprintf(msg, sizeof(msg), "botcmd: invalid bot index %d\n", idx);
+         printfunc(PRINTFUNC_INFO, arg, msg);
+         return TRUE;
+      }
+      const char *ccmd = arg2 ? arg2 : "";
+      const char *carg = arg3 ? arg3 : NULL;
+      FakeClientCommand(bots[idx].pEdict, ccmd, carg, NULL);
+      safevoid_snprintf(msg, sizeof(msg), "botcmd: sent \"%s %s\" to bot %d (\"%s\") model=%s\n",
+         ccmd, carg ? carg : "", idx, bots[idx].name, STRING(bots[idx].pEdict->v.model));
+      printfunc(PRINTFUNC_INFO, arg, msg);
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "ctf_info"))
+   {
+      // Diagnostics: dump CTF flag/base entities and bot team assignments
+      char msg[512];
+      edict_t *p = NULL;
+      int idx = 0;
+      while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+      {
+         edict_t *carrier = BotCTFGetFlagCarrier(p);
+         safevoid_snprintf(msg, sizeof(msg),
+            "jk_botti: FLAG[%d] model=\"%s\" v.team=%d detected_team=%d color=%.0f,%.0f,%.0f origin=%.0f,%.0f,%.0f carrier=%s raw_owner=%s\n",
+            idx, STRING(p->v.model), (int)p->v.team, BotCTFGetFlagTeamNum(p),
+            p->v.rendercolor.x, p->v.rendercolor.y, p->v.rendercolor.z,
+            p->v.origin.x, p->v.origin.y, p->v.origin.z,
+            carrier ? STRING(carrier->v.netname) : "none",
+            p->v.owner ? STRING(p->v.owner->v.netname) : "none");
+         printfunc(PRINTFUNC_INFO, arg, msg);
+         idx++;
+      }
+      if (idx == 0)
+      {
+         safevoid_snprintf(msg, sizeof(msg),
+            "jk_botti: CTF INFO - no item_ctfflag found (is_ctf_map=%d)\n", (int)g_is_ctf_map);
+         printfunc(PRINTFUNC_INFO, arg, msg);
+      }
+      p = NULL;
+      idx = 0;
+      while ((p = UTIL_FindEntityByClassname(p, "item_ctfbase")) != NULL)
+      {
+         safevoid_snprintf(msg, sizeof(msg),
+            "jk_botti: BASE[%d] model=\"%s\" v.team=%d color=%.0f,%.0f,%.0f origin=%.0f,%.0f,%.0f\n",
+            idx, STRING(p->v.model), (int)p->v.team,
+            p->v.rendercolor.x, p->v.rendercolor.y, p->v.rendercolor.z,
+            p->v.origin.x, p->v.origin.y, p->v.origin.z);
+         printfunc(PRINTFUNC_INFO, arg, msg);
+         idx++;
+      }
+      for (int i = 0; i < 32; i++)
+      {
+         if (!bots[i].is_used || !bots[i].pEdict)
+            continue;
+         const char *gteam = UTIL_GetGameTeamName(bots[i].pEdict);
+         Vector gw(0,0,0);
+         if (bots[i].waypoint_goal >= 0 && bots[i].waypoint_goal < num_waypoints)
+            gw = waypoints[bots[i].waypoint_goal].origin;
+         safevoid_snprintf(msg, sizeof(msg),
+            "jk_botti: BOT[%d] name=\"%s\" desired=%d detected=%d role=%d gamedll=\"%s\" pos=%.0f,%.0f,%.0f goal_type=%d goal_wpt=%d curr_wpt=%d goalpos=%.0f,%.0f,%.0f direct=%d hp=%.0f vel=%.0f weapons=0x%08x tm=%d/%d\n",
+            i, bots[i].name, bots[i].ctf_desired_team,
+            BotCTFGetPlayerTeamNum(bots[i].pEdict), bots[i].ctf_role,
+            gteam ? gteam : "(none)",
+            bots[i].pEdict->v.origin.x, bots[i].pEdict->v.origin.y, bots[i].pEdict->v.origin.z,
+            bots[i].wpt_goal_type, bots[i].waypoint_goal, bots[i].curr_waypoint_index, gw.x, gw.y, gw.z, (int)bots[i].b_direct_move,
+            bots[i].pEdict->v.health, bots[i].pEdict->v.velocity.Length(),
+            (unsigned int)bots[i].pEdict->v.weapons, bots[i].i_tripmine_state, bots[i].i_tripmine_deployed);
+         printfunc(PRINTFUNC_INFO, arg, msg);
+      }
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "weapons"))
+   {
+      // Diagnostics: dump the weapon list the game sent us (id -> classname)
+      char msg[256];
+      for (int i = 0; i < MAX_WEAPONS; i++)
+      {
+         if (weapon_defs[i].szClassname[0] == 0)
+            continue;
+         safevoid_snprintf(msg, sizeof(msg),
+            "jk_botti: WEAPON id=%d class=\"%s\" ammo1=%d ammo2=%d slot=%d pos=%d\n",
+            weapon_defs[i].iId, weapon_defs[i].szClassname,
+            weapon_defs[i].iAmmo1, weapon_defs[i].iAmmo2,
+            weapon_defs[i].iSlot, weapon_defs[i].iPosition);
+         printfunc(PRINTFUNC_INFO, arg, msg);
+      }
+      safevoid_snprintf(msg, sizeof(msg), "jk_botti: tripmine weapon id = %d\n", BotGetTripmineWeaponId());
+      printfunc(PRINTFUNC_INFO, arg, msg);
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "mines"))
+   {
+      // Diagnostics: list deployed trip mines (and the satchel charges)
+      char msg[256];
+      edict_t *p = NULL;
+      int idx = 0;
+      int n_mines = 0;
+      int n_satchels = 0;
+      while ((p = UTIL_FindEntityByClassname(p, "monster_tripmine")) != NULL)
+      {
+         safevoid_snprintf(msg, sizeof(msg),
+            "jk_botti: MINE[%d] origin=%.0f,%.0f,%.0f owner=%s\n", idx,
+            p->v.origin.x, p->v.origin.y, p->v.origin.z,
+            p->v.owner ? STRING(p->v.owner->v.netname) : "none");
+         printfunc(PRINTFUNC_INFO, arg, msg);
+         idx++;
+         n_mines++;
+      }
+      p = NULL;
+      idx = 0;
+      while ((p = UTIL_FindEntityByClassname(p, "monster_satchel")) != NULL)
+      {
+         safevoid_snprintf(msg, sizeof(msg),
+            "jk_botti: SATCHEL[%d] origin=%.0f,%.0f,%.0f owner=%s\n", idx,
+            p->v.origin.x, p->v.origin.y, p->v.origin.z,
+            p->v.owner ? STRING(p->v.owner->v.netname) : "none");
+         printfunc(PRINTFUNC_INFO, arg, msg);
+         idx++;
+         n_satchels++;
+      }
+      safevoid_snprintf(msg, sizeof(msg), "jk_botti: %d mines, %d satchels\n", n_mines, n_satchels);
+      printfunc(PRINTFUNC_INFO, arg, msg);
+      return TRUE;
+   }
+   else if (FStrEq(pcmd, "botmenu") || FStrEq(pcmd, "menu"))
+   {
+      if (cmdtype == CLICMD_TYPE && arg)
+      {
+         BotMenu_ShowMain((edict_t *)arg);
+         return TRUE;
+      }
+      return FALSE;
+   }
+   else if (FStrEq(pcmd, "follow"))
+   {
+      // "jk_botti follow <id>" (AMXX player index) or "jk_botti follow off"
+      if (arg1 && FStrEq(arg1, "off"))
+      {
+         qboolean any = FALSE;
+         for (int i = 0; i < 32; i++)
+         {
+            if (bots[i].is_used && bots[i].b_following)
+            {
+               bots[i].b_following = FALSE;
+               bots[i].pFollowTarget = NULL;
+               any = TRUE;
+            }
+         }
+         if (any)
+            UTIL_ConsolePrintf("bots will no longer follow");
+         return TRUE;
+      }
+
+      if (arg1 && *arg1)
+      {
+         int id = atoi(arg1);
+         edict_t *target = NULL;
+         if (id >= 1 && id <= gpGlobals->maxClients)
+            target = INDEXENT(id);
+         if (target && !FNullEnt(target) && !target->free && !(target->v.flags & FL_FAKECLIENT))
+         {
+            const char *speaker_name = STRING(target->v.netname);
+            if (!speaker_name) speaker_name = "boss";
+            // assign all eligible same-team bots to follow this player (simple policy;
+            // AMXX plugin enforces quotas/permissions externally)
+            int assigned = 0;
+            int target_ctf_team = 0;
+            if (g_is_ctf_map)
+               target_ctf_team = BotCTFGetPlayerTeamNum(target);
+            for (int i = 0; i < 32; i++)
+            {
+               bot_t &pBot = bots[i];
+               if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+                  continue;
+               if (is_team_play || g_is_ctf_map)
+               {
+                  if (g_is_ctf_map)
+                  {
+                     // If target team is unknown, allow all bots to follow (don't block)
+                     if (target_ctf_team == 0 || target_ctf_team > 2)
+                     {
+                        // Unknown team - allow follow
+                     }
+                     else
+                     {
+                        int bot_ctf_team = BotCTFGetPlayerTeamNum(pBot.pEdict);
+                        if (bot_ctf_team == 0 || bot_ctf_team != target_ctf_team)
+                           continue;
+                     }
+                  }
+                  else
+                  {
+                     char bteam[32]={0}, steam[32]={0};
+                     UTIL_GetTeam(pBot.pEdict, bteam, sizeof(bteam));
+                     UTIL_GetTeam(target, steam, sizeof(steam));
+                     if (bteam[0] && steam[0] && stricmp(bteam, steam) != 0)
+                        continue;
+                  }
+               }
+               pBot.b_following = TRUE;
+               pBot.pFollowTarget = target;
+               pBot.f_follow_command_time = gpGlobals->time;
+               assigned++;
+               // acknowledge like chat follow
+               char resp[128];
+               int r = RANDOM_LONG2(1, 3);
+               if (r == 1)
+                  safevoid_snprintf(resp, sizeof(resp), "Yes boss %s, following.", speaker_name);
+               else if (r == 2)
+                  safevoid_snprintf(resp, sizeof(resp), "Roger boss %s.", speaker_name);
+               else
+                  safevoid_snprintf(resp, sizeof(resp), "Yes sir %s, on my way.", speaker_name);
+               BotSayResponse(pBot, resp);
+            }
+            if (assigned > 0)
+               UTIL_ConsolePrintf("jk_botti: %d bot(s) following \"%s\"", assigned, speaker_name);
+            else
+               UTIL_ConsolePrintf("jk_botti: no eligible bots to follow \"%s\"", speaker_name);
+         }
+         else
+         {
+            UTIL_ConsolePrintf("jk_botti: follow target not found (id=%d)", id);
+         }
+      }
+      return TRUE;
+   }
+
+   // "jk_botti storm" - order all bots (or same-team if target id given) to attack enemy flag
+   else if (FStrEq(pcmd, "storm"))
+   {
+      edict_t *target = NULL;
+      if (arg1 && *arg1)
+      {
+         int id = atoi(arg1);
+         if (id >= 1 && id <= gpGlobals->maxClients)
+            target = INDEXENT(id);
+      }
+      int assigned = 0;
+      int target_ctf_team = 0;
+      if (target && !FNullEnt(target) && !target->free && !(target->v.flags & FL_FAKECLIENT) && g_is_ctf_map)
+         target_ctf_team = (int)target->v.team;
+      for (int i = 0; i < 32; i++)
+      {
+         bot_t &pBot = bots[i];
+         if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+            continue;
+         if (is_team_play && g_is_ctf_map && target_ctf_team >= 1 && target_ctf_team <= 2)
+         {
+            if ((int)pBot.pEdict->v.team != target_ctf_team)
+               continue;
+         }
+         pBot.b_following = FALSE;
+         pBot.pFollowTarget = NULL;
+         pBot.ctf_role = 0; // attacker
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_NONE;
+         pBot.b_direct_move = FALSE;
+         assigned++;
+      }
+      if (target)
+         UTIL_ConsolePrintf("jk_botti: storm order -> %d bot(s) attacking \"%s\"", assigned, STRING(target->v.netname));
+      else
+         UTIL_ConsolePrintf("jk_botti: storm order -> %d bot(s) attacking", assigned);
+      return TRUE;
+   }
+
+   // "jk_botti fallback" - order bots to defend/camp at base
+   else if (FStrEq(pcmd, "fallback"))
+   {
+      edict_t *target = NULL;
+      if (arg1 && *arg1)
+      {
+         int id = atoi(arg1);
+         if (id >= 1 && id <= gpGlobals->maxClients)
+            target = INDEXENT(id);
+      }
+      int assigned = 0;
+      int target_ctf_team = 0;
+      if (target && !FNullEnt(target) && !target->free && !(target->v.flags & FL_FAKECLIENT) && g_is_ctf_map)
+         target_ctf_team = (int)target->v.team;
+      for (int i = 0; i < 32; i++)
+      {
+         bot_t &pBot = bots[i];
+         if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+            continue;
+         if (is_team_play && g_is_ctf_map && target_ctf_team >= 1 && target_ctf_team <= 2)
+         {
+            if ((int)pBot.pEdict->v.team != target_ctf_team)
+               continue;
+         }
+         pBot.b_following = FALSE;
+         pBot.pFollowTarget = NULL;
+         pBot.ctf_role = 1; // defender
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_NONE;
+         pBot.b_direct_move = FALSE;
+         assigned++;
+      }
+      if (target)
+         UTIL_ConsolePrintf("jk_botti: fallback order -> %d bot(s) defending \"%s\"", assigned, STRING(target->v.netname));
+      else
+         UTIL_ConsolePrintf("jk_botti: fallback order -> %d bot(s) defending", assigned);
+      return TRUE;
+   }
+
+   // "jk_botti hold" - order bots to hold position
+   else if (FStrEq(pcmd, "hold"))
+   {
+      int assigned = 0;
+      for (int i = 0; i < 32; i++)
+      {
+         bot_t &pBot = bots[i];
+         if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+            continue;
+         pBot.b_following = FALSE;
+         pBot.pFollowTarget = NULL;
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_NONE;
+         pBot.b_direct_move = FALSE;
+         pBot.f_pause_time = gpGlobals->time + 5.0f;
+         assigned++;
+      }
+      UTIL_ConsolePrintf("jk_botti: hold order -> %d bot(s) holding", assigned);
       return TRUE;
    }
 
    return FALSE;
 }
 
-#if _DEBUG
 static void print_to_client(int, void *arg, char *msg)
 {
    ClientPrint((edict_t *)arg, HUD_PRINTNOTIFY, msg);
 }
-#endif
+
+static void BotSayResponse(bot_t &pBot, const char *text)
+{
+   if (!pBot.is_used || !pBot.pEdict || !text || !*text)
+      return;
+   if (pBot.b_bot_say && pBot.f_bot_say >= gpGlobals->time)
+      return;
+   safe_strcopy(pBot.bot_say_msg, sizeof(pBot.bot_say_msg), text);
+   pBot.b_bot_say = TRUE;
+   pBot.f_bot_say = gpGlobals->time + RANDOM_FLOAT2(0.3, 0.8) + strlen(pBot.bot_say_msg) * RANDOM_FLOAT2(0.12, 0.2);
+}
+
+static void BotHandleFollowSay(edict_t *pSpeaker, const char *msg)
+{
+   if (!pSpeaker || !msg || !*msg || !gpGlobals->deathmatch)
+      return;
+   if (FNullEnt(pSpeaker) || (pSpeaker->v.flags & FL_FAKECLIENT))
+      return;
+
+   // case-insensitive phrase detection
+   char lmsg[256];
+   int j = 0;
+   for (int k = 0; msg[k] && j < (int)sizeof(lmsg) - 1; k++, j++)
+      lmsg[j] = (char)tolower((unsigned char)msg[k]);
+   lmsg[j] = 0;
+
+   qboolean want_follow = (strstr(lmsg, "follow me") != NULL);
+   if (!want_follow && strstr(lmsg, "follow") != NULL && !strstr(lmsg, "stop") && !strstr(lmsg, "don't") && !strstr(lmsg, "dont"))
+      want_follow = TRUE;
+   qboolean want_stop   = (strstr(lmsg, "stop follow") != NULL || strstr(lmsg, "stop following") != NULL ||
+                           strstr(lmsg, "stay here") != NULL || strstr(lmsg, "hold position") != NULL ||
+                           strstr(lmsg, "stop") == lmsg || strstr(lmsg, " stop") != NULL ||
+                           FStrEq(lmsg, "stop"));
+   if (!want_follow && !want_stop)
+      return;
+   // avoid "stop" triggering follow; prefer stop if both matched oddly
+   if (want_stop) want_follow = FALSE;
+
+   const char *speaker_name = STRING(pSpeaker->v.netname);
+   if (!speaker_name) speaker_name = "boss";
+
+   int speaker_ctf_team = 0;
+   if (g_is_ctf_map)
+      speaker_ctf_team = BotCTFGetPlayerTeamNum(pSpeaker);
+
+   qboolean any_stopped = FALSE;
+   int follow_assigned = 0;
+   const int max_say_followers = 32; // squad follow: allow full same-team response
+   for (int i = 0; i < 32; i++)
+   {
+      bot_t &pBot = bots[i];
+      if (!pBot.is_used || !pBot.pEdict || pBot.pEdict->free)
+         continue;
+      // same team in teamplay if possible; in CTF always respect team
+      if (is_team_play || g_is_ctf_map)
+      {
+         if (g_is_ctf_map)
+         {
+            // If speaker team is unknown, allow all bots to follow (don't block)
+            if (speaker_ctf_team == 0 || speaker_ctf_team > 2)
+            {
+               // Unknown team - allow follow
+            }
+            else
+            {
+               int bot_ctf_team = BotCTFGetPlayerTeamNum(pBot.pEdict);
+               if (bot_ctf_team == 0 || bot_ctf_team != speaker_ctf_team)
+                  continue;
+            }
+         }
+         else
+         {
+            char bteam[32]={0}, steam[32]={0};
+            UTIL_GetTeam(pBot.pEdict, bteam, sizeof(bteam));
+            UTIL_GetTeam(pSpeaker, steam, sizeof(steam));
+            if (bteam[0] && steam[0] && stricmp(bteam, steam) != 0)
+               continue;
+         }
+      }
+
+      // TODO: integrate AMXX highlander/admin follower limits & assignments.
+      // Chat "follow me" assigns a limited squad; explicit AMXX command can assign more.
+      if (want_follow)
+      {
+         if (follow_assigned >= max_say_followers)
+            continue;
+         pBot.b_following = TRUE;
+         pBot.pFollowTarget = pSpeaker;
+         pBot.f_follow_command_time = gpGlobals->time;
+         follow_assigned++;
+         char resp[128];
+         int r = RANDOM_LONG2(1, 3);
+         if (r == 1)
+            safevoid_snprintf(resp, sizeof(resp), "Yes boss %s, following.", speaker_name);
+         else if (r == 2)
+            safevoid_snprintf(resp, sizeof(resp), "Roger boss %s.", speaker_name);
+         else
+            safevoid_snprintf(resp, sizeof(resp), "Yes sir %s, on my way.", speaker_name);
+         BotSayResponse(pBot, resp);
+      }
+      else if (want_stop)
+      {
+         if (pBot.b_following && pBot.pFollowTarget == pSpeaker)
+         {
+            pBot.b_following = FALSE;
+            pBot.pFollowTarget = NULL;
+            any_stopped = TRUE;
+            char resp[128];
+            int r = RANDOM_LONG2(1, 3);
+            if (r == 1)
+               safevoid_snprintf(resp, sizeof(resp), "Yes boss, holding position.");
+            else if (r == 2)
+               safevoid_snprintf(resp, sizeof(resp), "Roger boss, standing by.");
+            else
+               safevoid_snprintf(resp, sizeof(resp), "Boss, standing by.");
+            BotSayResponse(pBot, resp);
+         }
+      }
+   }
+   if (want_stop && any_stopped)
+      UTIL_ConsolePrintf("bots will no longer follow");
+   if (want_follow)
+   {
+      if (follow_assigned > 0)
+         UTIL_ConsolePrintf("jk_botti: %d bot(s) following \"%s\" (chat)", follow_assigned, speaker_name);
+      else
+         UTIL_ConsolePrintf("jk_botti: no eligible bots to follow \"%s\" (chat)", speaker_name);
+   }
+}
 
 FORCE_STACK_ALIGN void ClientCommand( edict_t *pEntity )
 {
+   // Handle player menuselect for jk_botti bot menu (CTF maps only)
+   if (gpGlobals->deathmatch && pEntity && !FNullEnt(pEntity) && !(pEntity->v.flags & FL_FAKECLIENT))
+   {
+      const char *pcmd0 = CMD_ARGV(0);
+      if (pcmd0 && FStrEq(pcmd0, "menuselect"))
+      {
+         int sel = atoi(CMD_ARGV(1));
+         if (BotMenu_HandleSelect(pEntity, sel))
+         {
+            RETURN_META(MRES_SUPERCEDE);
+         }
+      }
+      else if (pcmd0 && FStrEq(pcmd0, "botmenu"))
+      {
+         // only show bot command menu on CTF maps
+         if (!g_is_ctf_map)
+         {
+            ClientPrint(pEntity, HUD_PRINTTALK, "[jk_botti] Bot menu only available on CTF maps\n");
+            RETURN_META(MRES_SUPERCEDE);
+         }
+         BotMenu_ShowMain(pEntity);
+         RETURN_META(MRES_SUPERCEDE);
+      }
+      else if (pcmd0 && (FStrEq(pcmd0, "say") || FStrEq(pcmd0, "say_team")))
+      {
+         const char *msg = CMD_ARGV(1);
+         if (msg && *msg)
+            BotHandleFollowSay(pEntity, msg);
+      }
+      else if (pcmd0 && (FStrEq(pcmd0, "waypoint_generate") || FStrEq(pcmd0, "waypoint_count") ||
+                          FStrEq(pcmd0, "waypoint_clear") || FStrEq(pcmd0, "waypoint_save") ||
+                          FStrEq(pcmd0, "waypoint_add") || FStrEq(pcmd0, "ctf_info") ||
+                          FStrEq(pcmd0, "weapons") || FStrEq(pcmd0, "mines")))
+      {
+         // allow the waypoint/ctf helpers as plain client commands too
+         ProcessCommand(CLICMD_TYPE, print_to_client, pEntity, pcmd0, CMD_ARGV(1), CMD_ARGV(2),
+                        CMD_ARGV(3), CMD_ARGV(4), CMD_ARGV(5));
+         RETURN_META(MRES_SUPERCEDE);
+      }
+   }
+
    // only allow custom commands if deathmatch mode and NOT dedicated server and
    // client sending command is the listen server client...
 
@@ -1315,6 +2123,8 @@ FORCE_STACK_ALIGN void jk_botti_ServerCommand (void)
       if(max_bots != -1 && min_bots != -1)
       {
          max_bots = min_bots = -1;
+         CVAR_SET_STRING("min_bots", "-1");
+         CVAR_SET_STRING("max_bots", "-1");
          UTIL_ConsolePrintf("Disabled min_bots/max_bots.");
       }
    }

@@ -18,6 +18,10 @@
     do { if (unlikely(!!(_x_))) UTIL_AssertConsolePrintf(__FILE__, #_x_, __LINE__); } while(0)
 
 
+// number of rays each bot casts around itself to sense the local geometry
+#define BOT_SENSOR_RAYS 12
+
+
 // stuff for Win32 vs. Linux builds
 
 #ifdef __linux__
@@ -64,15 +68,34 @@ typedef int BOOL;
 #define RESPAWN_IS_RESPAWNING    3
 
 // waypoint goal types
-#define WPT_GOAL_NONE      0
-#define WPT_GOAL_HEALTH    1
-#define WPT_GOAL_ARMOR     2
-#define WPT_GOAL_WEAPON    3
-#define WPT_GOAL_AMMO      4
-#define WPT_GOAL_ITEM      5
-#define WPT_GOAL_LOCATION  8
-#define WPT_GOAL_TRACK_SOUND  9
-#define WPT_GOAL_ENEMY     10
+#define WPT_GOAL_NONE        0
+#define WPT_GOAL_HEALTH      1
+#define WPT_GOAL_ARMOR       2
+#define WPT_GOAL_WEAPON      3
+#define WPT_GOAL_AMMO        4
+#define WPT_GOAL_ITEM        5
+#define WPT_GOAL_LOCATION    8
+#define WPT_GOAL_TRACK_SOUND 9
+#define WPT_GOAL_ENEMY       10
+#define WPT_GOAL_FLAG        11
+#define WPT_GOAL_FLAG_GOAL   12
+#define WPT_GOAL_FLAG_RETURN 13
+#define WPT_GOAL_FLAG_ESCORT 14
+#define WPT_GOAL_FLAG_DEFEND 15
+
+// trip mine behaviour (OP4)
+#define BOT_TRIPMINE_MAX_PER_LIFE    2
+#define BOT_TRIPMINE_COOLDOWN        20.0f
+#define BOT_TRIPMINE_PICKUP_TIMEOUT  10.0f
+#define BOT_TRIPMINE_PICKUP_RANGE    600.0f
+
+// Bot personalities
+#define PERSONALITY_NORMAL    0
+#define PERSONALITY_CAMPER    1
+#define PERSONALITY_SNIPER    2
+#define PERSONALITY_FOLLOWER  3
+#define PERSONALITY_CHATTERBOX 4
+#define PERSONALITY_COUNT     5
 
 // instant damage (from cbase.h)
 #define DMG_CRUSH       (1 << 0) // crushed by falling or moving object
@@ -259,6 +282,7 @@ typedef struct
    float f_satchel_detonate_time;  // >0 = satchels deployed, value = force-detonate deadline
    float f_satchel_check_time;     // throttle for proximity checks
    qboolean b_satchel_detonating;  // TRUE = committed to detonation, waiting for weapon switch
+   int   i_satchel_retry_count;    // failed satchel weapon switches (give up after a few tries)
    int   charging_weapon_id;
    float f_grenade_search_time;
    float f_grenade_found_time;
@@ -274,6 +298,14 @@ typedef struct
    qboolean  b_shoot_tripmine;
    Vector v_tripmine;
    edict_t *tripmine_edict;
+
+   // trip mine deployment (OP4)
+   int   i_tripmine_deployed;   // mines deployed this life
+   float f_tripmine_time;       // next allowed deployment time
+   float f_tripmine_pickup_time;// next allowed attempt to fetch a mine pickup
+   int   i_tripmine_state;      // 0 = idle, 1 = switching to mine, 2 = throwing
+   float f_tripmine_state_time; // when the current state was entered
+   edict_t *pTripminePickup;    // trip mine pickup the bot is walking to
 
    qboolean  b_use_health_station;
    float f_use_health_time;
@@ -304,7 +336,75 @@ typedef struct
 
    bot_current_weapon_t current_weapon;  // one current weapon for each bot
    int m_rgAmmo[MAX_AMMO_SLOTS];  // total ammo amounts (1 array for each bot)
+
+   // CTF powerups / flagrunner state
+   int ctf_powerup;
+   float f_ctf_powerup_time;
+   float f_ctf_last_cap_time; // time bot last capped, used to force push to enemy base
+   qboolean b_was_carrying_enemy_flag; // track cap transition
+   int ctf_path[16]; // remembered waypoints toward enemy flag (for retracing)
+   int ctf_path_len;
+   float f_ctf_stuck_time; // time bot got stuck with flag
+
+   // local obstacle sensors (rays cast around the bot each think frame)
+   float sensor_dist[BOT_SENSOR_RAYS];      // distance to obstacle per ray
+   qboolean sensor_low[BOT_SENSOR_RAYS];    // obstacle is low (step/jump over)
+   float sensor_fwd;                         // free distance straight ahead
+   float sensor_left;                        // free distance to the left
+   float sensor_right;                       // free distance to the right
+   qboolean sensor_trapped;                  // boxed in on all sides
+
+   // personality / CTF join state
+   int personality;
+   qboolean ctf_team_sent;
+   qboolean ctf_class_sent;
+   int ctf_class_retries;
+   float ctf_join_retry_time;
+   int ctf_desired_team; // 1 or 2, 0 = none
+   int ctf_desired_class; // 1..7 for OP4 CTF classes
+   int ctf_role; // 0=attacker, 1=defender
+
+   // follow command state
+   edict_t *pFollowTarget;
+   qboolean b_following;
+   float f_follow_command_time;
+
+   // direct movement fallback (no-waypoint hone-in for follow/CTF)
+   qboolean b_direct_move;
+   Vector v_direct_move_goal;
+   float f_direct_move_block_time; // last time direct move was blocked by a wall
+
+   // bad ladder approach memory (auto-avoid wrong-side/backside ladder routes)
+   int bad_ladder_wpt[4];
+   float f_bad_ladder_wpt_until[4];
+   int ladder_approach_wpt;
+   float f_ladder_approach_start;
 } bot_t;
+
+#define BOT_CTF_POWERUP_NONE          0
+#define BOT_CTF_POWERUP_BACKPACK      1  // item_ctfbackpack
+#define BOT_CTF_POWERUP_REGENERATION  2  // item_ctfregeneration
+#define BOT_CTF_POWERUP_PORTABLEHEV   3  // item_ctfportablehev
+#define BOT_CTF_POWERUP_LONGJUMP      4  // item_ctflongjump
+#define BOT_CTF_POWERUP_ACCELERATOR   5  // item_ctfaccelerator
+
+// flagrunner mode: 0 off, 1 auto (learned maps), 2 demo/truce
+extern int bot_ctf_flagrunner_mode;
+extern int bot_ctf_flagrunner_learn_captures;
+extern int bot_ctf_flagrunner_announce;
+extern int bot_ctf_max_flag_attackers;
+extern int bot_auto_gen_waypoints;
+extern int bot_ctf_navigation;
+extern int bot_ctf_tripmine;   // 1 = bots may deploy trip mines when defending
+extern qboolean g_is_ctf_map;
+
+qboolean BotCTFFlagRunnerActive(void);
+qboolean BotCTFFlagRunnerDemoTruce(void);
+void BotOnBotCaptureFlag(bot_t &pBot);
+void BotHandleLoggedMessage(const char *msg);
+
+extern int jk_botti_ctf_team_mode; // 0=auto/default, 1=alternating balance, etc.
+const char *BotPersonalityName(int personality);
 
 #define MAX_TEAMS 32
 #define MAX_TEAMNAME_LENGTH 16
@@ -361,6 +461,22 @@ typedef struct
 } lumpinfo_t;
 
 extern bot_t bots[32];
+
+// Goal selection (follow/CTF/items) defined in bot_navigate.cpp
+void BotFindWaypointGoal( bot_t &pBot );
+qboolean BotFindWaypointGoalTrackSound(bot_t &pBot, edict_t *&pTrackSoundEdict, int &index, float &mindistance, int &goal_type);
+void BotFindWaypointGoalSearchHealthArmor(bot_t &pBot, int &index, float &mindistance, int &goal_type);
+void BotFindWaypointGoalSearchWeaponAmmo(bot_t &pBot, int &index, float &mindistance, int &goal_type);
+
+// Name selection (defined in bot.cpp)
+void BotNameBagReset(void);
+
+// CTF team detection (defined in bot_navigate.cpp and bot_combat.cpp)
+int BotCTFGetBotTeamNum(edict_t *pEdict);
+int BotCTFGetPlayerTeamNum(edict_t *pEdict);
+int BotCTFGetFlagTeamNum(edict_t *pFlag);
+edict_t *BotCTFGetFlagCarrier(edict_t *pFlag);
+void BotCTFResetFlagTeams(void);
 extern int submod_id;
 extern int m_spriteTexture;
 

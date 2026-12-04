@@ -7,7 +7,7 @@
 #ifndef BOT_CONFIG_INIT_H
 #define BOT_CONFIG_INIT_H
 
-#define MAX_BOT_NAMES 100
+#define MAX_BOT_NAMES 2048
 #define MAX_BOT_LOGOS 100
 
 extern int number_names;

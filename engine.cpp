@@ -37,6 +37,8 @@ int botMsgIndex;
 
 qboolean g_in_intermission = FALSE;
 
+extern void BotHandleLoggedMessage(const char *msg);
+
 
 typedef struct event_info_s {
    int eventindex;
@@ -529,11 +531,26 @@ C_DLLEXPORT FORCE_STACK_ALIGN int GetEngineFunctions (enginefuncs_t *pengfuncsFr
 }
 
 
+static FORCE_STACK_ALIGN void pfnAlertMessage_Post(ALERT_TYPE atype, char *szFmt, ...)
+{
+   if (atype == at_logged && szFmt)
+   {
+      char msg[1024];
+      va_list argptr;
+      va_start(argptr, szFmt);
+      safevoid_vsnprintf(msg, sizeof(msg), szFmt, argptr);
+      va_end(argptr);
+      BotHandleLoggedMessage(msg);
+   }
+   RETURN_META(MRES_IGNORED);
+}
+
 C_DLLEXPORT FORCE_STACK_ALIGN int GetEngineFunctions_POST (enginefuncs_t *pengfuncsFromEngine, int *interfaceVersion)
 {
    memset(pengfuncsFromEngine, 0, sizeof(enginefuncs_t));
 
    pengfuncsFromEngine->pfnPrecacheEvent = pfnPrecacheEvent_Post;
+   pengfuncsFromEngine->pfnAlertMessage = pfnAlertMessage_Post;
 
    return TRUE;
 }

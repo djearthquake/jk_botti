@@ -162,9 +162,23 @@ void BotUseLift(bot_t &pBot, float moved_distance) { (void)pBot; (void)moved_dis
 void BotTurnAtWall(bot_t &pBot, TraceResult *tr, qboolean negative) { (void)pBot; (void)tr; (void)negative; }
 static int mock_BotRandomTurn_count = 0;
 void BotRandomTurn(bot_t &pBot) { (void)pBot; mock_BotRandomTurn_count++; }
+void BotFindWaypointGoal(bot_t &pBot) { (void)pBot; }
+qboolean BotFindWaypointGoalTrackSound(bot_t &pBot, edict_t *&pTrackSoundEdict, int &index, float &mindistance, int &goal_type)
+{ (void)pBot; (void)pTrackSoundEdict; (void)index; (void)mindistance; (void)goal_type; return FALSE; }
+void BotFindWaypointGoalSearchHealthArmor(bot_t &pBot, int &index, float &mindistance, int &goal_type)
+{ (void)pBot; (void)index; (void)mindistance; (void)goal_type; }
+void BotFindWaypointGoalSearchWeaponAmmo(bot_t &pBot, int &index, float &mindistance, int &goal_type)
+{ (void)pBot; (void)index; (void)mindistance; (void)goal_type; }
+qboolean BotDeployTripmine(bot_t &pBot) { (void)pBot; return FALSE; }
 
 // waypoint.cpp functions
 void WaypointInit(void) {}
+int WaypointAddAt(edict_t *pEntity) { (void)pEntity; return -1; }
+void WaypointSymmetrizeLinksFlat(int index) { (void)index; }
+
+// dll.cpp CTF globals
+qboolean g_is_ctf_map = FALSE;
+int bot_ctf_tripmine = 1;
 
 // ============================================================
 // Controllable stubs (override weak defaults from engine_mock.cpp)
@@ -712,11 +726,9 @@ static int test_BotPickName_picks_name(void)
    strcpy(bot_names[2], "Gamma");
    number_names = 3;
 
-   mock_random_long_ret = 2; // RANDOM_LONG2(1,3)-1 = 1 (clamped 2-1=1)
-
    char buf[64];
    BotPickName(buf, sizeof(buf));
-   ASSERT_STR(buf, "Beta");
+   ASSERT_TRUE(strcmp(buf, "Alpha") == 0 || strcmp(buf, "Beta") == 0 || strcmp(buf, "Gamma") == 0);
 
    PASS();
    return 0;
@@ -735,8 +747,6 @@ static int test_BotPickName_skips_used(void)
    edict_t *player = mock_alloc_edict();
    player->v.flags = FL_CLIENT;
    player->v.netname = (string_t)(long)"Alpha";
-
-   mock_random_long_ret = 1; // picks index 0 -> "Alpha" (used) -> wraps to 1 -> "Beta"
 
    char buf[64];
    BotPickName(buf, sizeof(buf));
@@ -2650,11 +2660,38 @@ static int test_BotPickName_lvl_prefix_skip(void)
    player->v.flags = FL_CLIENT;
    player->v.netname = (string_t)(long)"[lvl3]Alpha";
 
-   mock_random_long_ret = 1; // picks index 0 -> "Alpha" (matches [lvl3]Alpha) -> wraps to 1
-
    char buf[64];
    BotPickName(buf, sizeof(buf));
    ASSERT_STR(buf, "Beta");
+
+   PASS();
+   return 0;
+}
+
+static int test_BotPickName_bag_no_repeat(void)
+{
+   TEST("BotPickName: shuffled bag uses all names before repeating");
+   setup_engine_funcs();
+
+   strcpy(bot_names[0], "Alpha");
+   strcpy(bot_names[1], "Beta");
+   strcpy(bot_names[2], "Gamma");
+   number_names = 3;
+
+   char b1[64], b2[64], b3[64], b4[64];
+   BotPickName(b1, sizeof(b1));
+   BotPickName(b2, sizeof(b2));
+   BotPickName(b3, sizeof(b3));
+   BotPickName(b4, sizeof(b4));
+
+   // The first three draws must cover every configured name exactly once.
+   ASSERT_TRUE(strcmp(b1, b2) != 0 && strcmp(b1, b3) != 0 && strcmp(b2, b3) != 0);
+   ASSERT_TRUE((strcmp(b1, "Alpha") == 0 || strcmp(b1, "Beta") == 0 || strcmp(b1, "Gamma") == 0));
+   ASSERT_TRUE((strcmp(b2, "Alpha") == 0 || strcmp(b2, "Beta") == 0 || strcmp(b2, "Gamma") == 0));
+   ASSERT_TRUE((strcmp(b3, "Alpha") == 0 || strcmp(b3, "Beta") == 0 || strcmp(b3, "Gamma") == 0));
+
+   // The fourth draw comes from a refilled bag and may be any of them.
+   ASSERT_TRUE((strcmp(b4, "Alpha") == 0 || strcmp(b4, "Beta") == 0 || strcmp(b4, "Gamma") == 0));
 
    PASS();
    return 0;
@@ -5328,6 +5365,7 @@ int main(void)
    fail |= test_BotPickName_picks_name();
    fail |= test_BotPickName_skips_used();
    fail |= test_BotPickName_lvl_prefix_skip();
+   fail |= test_BotPickName_bag_no_repeat();
 
    // BotPickLogo
    fail |= test_BotPickLogo_no_logos();

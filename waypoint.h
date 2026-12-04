@@ -9,6 +9,10 @@
 
 #include <limits.h>
 
+// Maximum waypoints.
+// Note: the path matrix is allocated for the number of waypoints actually
+// loaded (not this maximum), so the only fixed cost is the path list.
+// Keep this high enough for existing hand made waypoint files to load.
 #define MAX_WAYPOINTS 1024
 #define MAX_WAYPOINT_MATRIX (MAX_WAYPOINTS*MAX_WAYPOINTS)
 
@@ -36,6 +40,9 @@
 #define W_FL_LIFT_END    (1<<15) /* handled otherwise as normal waypoint except only one incoming path from lift-start,
                                     other incoming paths are ignored (at creating time of other waypoints). */
 
+#define W_FL_FLAG        (1<<16) /* flag position (item_ctfflag) */
+#define W_FL_FLAG_GOAL   (1<<17) /* flag capture/base goal (item_ctfbase) */
+
 #define W_FL_DELETED     (1u<<31) /* used by waypoint allocation code */
 
 
@@ -49,6 +56,10 @@
 #define WPF_SUBVERSION_1_00 1 // jk_botti 0.30-1.00
 #define WPF_SUBVERSION_1_02 2 // jk_botti 1.02-1.10
 #define WPF_SUBVERSION_1_10 3 // jk_botti 1.10-
+#define WPF_SUBVERSION_CURRENT 4 // renewed/pruned minimal-generation format
+
+// Waypoint file flags
+#define WPF_FLAG_RENEWED (1<<0) // file has been renewed/pruned to current standard
 
 
 // define the waypoint file header structure...
@@ -95,6 +106,19 @@ int  WaypointFindRandomGoal(int *out_indexes, int max_indexes, edict_t *pEntity,
 void WaypointAddLift(edict_t * pent, const Vector &start, const Vector &end);
 qboolean WaypointLoad(edict_t *pEntity);
 void WaypointSave(void);
+int  WaypointAddAt(edict_t *pEntity);
+void WaypointSymmetrizeLinksFlat(int index);
+
+// grid based waypoint generator
+int      WaypointAddAtOrigin(const Vector &origin, int flags, int itemflags = 0);
+int      WaypointFindGoalWaypointForEntity(edict_t *pEntity, int flags, float max_dist);
+qboolean WaypointGenerateStart(void);
+qboolean WaypointGenerateActive(void);
+int      WaypointGenerateAdded(void);
+void     WaypointGenerateThink(void);
+void     WaypointSetCellSize(float size);
+void     WaypointClear(void);
+qboolean WaypointFileExists(void);
 int  WaypointFindReachable(edict_t *pEntity, float range);
 void WaypointThink(edict_t *pEntity);
 void WaypointFloyds(short *shortest_path, short *from_to);

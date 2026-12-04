@@ -44,6 +44,9 @@ endif
 ifeq ($(origin CC),default)
 CC = gcc -m32
 endif
+ifeq ($(origin CXX),default)
+CXX = g++ -m32
+endif
 ifeq ($(origin AR),default)
 AR = ar rc
 endif

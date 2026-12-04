@@ -58,6 +58,19 @@ extern char *team_blockedlist;
 
 extern char g_team_list[TEAMPLAY_TEAMLISTLENGTH];
 extern char g_team_names[MAX_TEAMS][MAX_TEAMNAME_LENGTH];
+
+const char *BotPersonalityName(int personality)
+{
+   switch (personality)
+   {
+      case PERSONALITY_CAMPER:     return "camper";
+      case PERSONALITY_SNIPER:     return "sniper";
+      case PERSONALITY_FOLLOWER:   return "follower";
+      case PERSONALITY_CHATTERBOX: return "chatterbox";
+      case PERSONALITY_NORMAL:
+      default:                     return "normal";
+   }
+}
 extern int g_team_scores[MAX_TEAMS];
 extern int g_num_teams;
 extern qboolean g_team_limit;
@@ -122,6 +135,9 @@ static void BotSpawnInit_TimersAndPhysics( bot_t &pBot )
    pBot.f_waypoint_goal_time = 0.0;
    pBot.prev_waypoint_distance = 0.0;
    pBot.f_last_item_found = 0.0;
+   for (int _bli = 0; _bli < 4; _bli++) { pBot.bad_ladder_wpt[_bli] = -1; pBot.f_bad_ladder_wpt_until[_bli] = 0.0f; }
+   pBot.ladder_approach_wpt = -1;
+   pBot.f_ladder_approach_start = 0.0f;
 
    pBot.pTrackSoundEdict = NULL;
    pBot.f_track_sound_time = 0.0;
@@ -153,10 +169,11 @@ static void BotSpawnInit_CombatState( bot_t &pBot )
 
    pBot.f_duck_time = 0.0;
 
-   pBot.f_random_jump_time = 0.0;
+   // delay random movement/jumping at spawn to prevent jitter and focus on objectives
+   pBot.f_random_jump_time = gpGlobals->time + 5.0f;
    pBot.f_random_jump_duck_time = 0.0;
    pBot.f_random_jump_duck_end = 0.0;
-   pBot.f_random_duck_time = 0.0;
+   pBot.f_random_duck_time = gpGlobals->time + 5.0f;
    pBot.prev_random_type = 0;
 
    pBot.f_sniper_aim_time = 0.0;
@@ -167,6 +184,7 @@ static void BotSpawnInit_CombatState( bot_t &pBot )
    pBot.f_satchel_detonate_time = 0;
    pBot.f_satchel_check_time = 0;
    pBot.b_satchel_detonating = FALSE;
+   pBot.i_satchel_retry_count = 0;
    pBot.charging_weapon_id = 0;
    pBot.f_grenade_search_time = 0.0;
    pBot.f_grenade_found_time = 0.0;
@@ -182,7 +200,7 @@ static void BotSpawnInit_SpecialAbilities( bot_t &pBot )
 {
    pBot.b_longjump_do_jump = FALSE;
    pBot.b_longjump = FALSE;
-   pBot.f_combat_longjump = 0.0;
+   pBot.f_combat_longjump = gpGlobals->time + 5.0f;
    pBot.f_longjump_time = 0.0;
    pBot.b_combat_longjump = FALSE;
 
@@ -190,6 +208,13 @@ static void BotSpawnInit_SpecialAbilities( bot_t &pBot )
    pBot.b_shoot_tripmine = FALSE;
    pBot.v_tripmine = Vector(0,0,0);
    pBot.tripmine_edict = NULL;
+
+   pBot.i_tripmine_deployed = 0;
+   pBot.f_tripmine_time = gpGlobals->time + 5.0f;
+   pBot.f_tripmine_pickup_time = 0.0f;
+   pBot.i_tripmine_state = 0;
+   pBot.f_tripmine_state_time = 0.0f;
+   pBot.pTripminePickup = NULL;
 
    pBot.b_use_health_station = FALSE;
    pBot.f_use_health_time = 0.0;
@@ -201,6 +226,59 @@ static void BotSpawnInit_SpecialAbilities( bot_t &pBot )
    pBot.b_lift_moving = FALSE;
 
    pBot.v_use_target = Vector(0,0,0);
+
+   // CTF powerups reset on spawn
+   pBot.ctf_powerup = BOT_CTF_POWERUP_NONE;
+   pBot.f_ctf_powerup_time = 0.0f;
+   pBot.f_ctf_last_cap_time = 0.0f;
+   pBot.b_was_carrying_enemy_flag = FALSE;
+   pBot.ctf_path_len = 0;
+   pBot.f_ctf_stuck_time = 0.0f;
+
+   // Reset per-spawn CTF join/menu state only if not already properly on a team.
+   // Avoid re-sending join/class commands on every respawn (causes join/role spam).
+   {
+      qboolean on_team = FALSE;
+      edict_t *pEd = pBot.pEdict;
+      if (pEd && !FNullEnt(pEd))
+      {
+         int ct = (int)pEd->v.team;
+         if (ct == 1 || ct == 2)
+            on_team = TRUE;
+         else
+         {
+            char tname[32] = {0};
+            UTIL_GetTeam(pEd, tname, sizeof(tname));
+            if (!stricmp(tname, "black mesa") || !stricmp(tname, "opposing force"))
+               on_team = TRUE;
+         }
+      }
+      if (!on_team)
+      {
+         pBot.ctf_team_sent = FALSE;
+         pBot.ctf_class_sent = FALSE;
+         pBot.ctf_class_retries = 0;
+      }
+      else
+      {
+         // Keep desired team in sync and avoid re-issuing join/class commands.
+         if (pEd && ((int)pEd->v.team == 1 || (int)pEd->v.team == 2))
+            pBot.ctf_desired_team = (int)pEd->v.team;
+         pBot.ctf_team_sent = TRUE;
+         pBot.ctf_class_sent = TRUE;
+         pBot.ctf_class_retries = 3; // don't trigger extra selectchar retries
+      }
+   }
+   pBot.ctf_join_retry_time = 0.0f;
+   pBot.pFollowTarget = NULL;
+   pBot.b_following = FALSE;
+   pBot.f_follow_command_time = 0.0f;
+   pBot.b_direct_move = FALSE;
+   pBot.v_direct_move_goal = Vector(0,0,0);
+   pBot.f_direct_move_block_time = 0.0f;
+   // assign CTF role if unset (strongly favor attackers/flag runners)
+   if (pBot.ctf_role != 0 && pBot.ctf_role != 1)
+      pBot.ctf_role = 0;
 }
 
 
@@ -247,6 +325,52 @@ static void BotSpawnInit_BehaviorAndInventory( bot_t &pBot )
 
    memset(&(pBot.current_weapon), 0, sizeof(pBot.current_weapon));
    memset(&(pBot.m_rgAmmo), 0, sizeof(pBot.m_rgAmmo));
+
+   // Give bots an immediate objective on spawn to break "butter churn"/idle circling.
+   // Head toward own flag/base first (then normal CTF logic takes over).
+   if (g_is_ctf_map && pBot.pEdict && !FNullEnt(pBot.pEdict))
+   {
+      edict_t *best = NULL;
+      float best_d = 999999.0f;
+      edict_t *p = NULL;
+      int my_team = 0;
+      char tname[32] = {0};
+      UTIL_GetTeam(pBot.pEdict, tname, sizeof(tname));
+      if (!stricmp(tname, "black mesa")) my_team = 1;
+      else if (!stricmp(tname, "opposing force")) my_team = 2;
+      else my_team = (int)pBot.pEdict->v.team;
+
+      // Prefer own team's flag/base to get out of spawn and into play.
+      while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+      {
+         int ft = 0;
+         // Try to infer flag team by base proximity/team info if available
+         ft = (int)p->v.team;
+         // fallback: detect by nearest base team? skip complex detection, just consider all flags but prefer closer
+         float d = (p->v.origin - pBot.pEdict->v.origin).Length();
+         // if we can identify team, prefer own flag strongly
+         if (my_team != 0 && ft == my_team)
+            d *= 0.25f;
+         if (d < best_d) { best_d = d; best = p; }
+      }
+      // try bases as well
+      p = NULL;
+      while ((p = UTIL_FindEntityByClassname(p, "item_ctfbase")) != NULL)
+      {
+         int bt = (int)p->v.team;
+         float d = (p->v.origin - pBot.pEdict->v.origin).Length();
+         if (my_team != 0 && bt == my_team)
+            d *= 0.25f;
+         if (d < best_d) { best_d = d; best = p; }
+      }
+      if (best)
+      {
+         pBot.b_direct_move = TRUE;
+         pBot.v_direct_move_goal = best->v.origin;
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_LOCATION;
+      }
+   }
 }
 
 
@@ -350,12 +474,146 @@ static void BotSprayLogo(bot_t &pBot)
 }
 
 
+// Shuffled name bag: every configured name is used once before any name can
+// repeat.  A dedicated RNG is reseeded for each map so the first names on a
+// new map are not a continuation (or repeat) of the previous map's order.
+static int bot_name_bag[MAX_BOT_NAMES];
+static int bot_name_bag_count = 0;
+static int bot_name_bag_pos = 0;
+static int bot_name_bag_total = -1;
+static unsigned int bot_name_rng_state = 0;
+static unsigned int bot_name_bag_generation = 0;
+static int bot_name_seed_pending = 1;
+
+static unsigned int BotNameHashString(const char *text)
+{
+   unsigned int hash = 2166136261u;
+
+   if (text == NULL)
+      return hash;
+
+   while (*text)
+   {
+      hash ^= (unsigned char)*text++;
+      hash *= 16777619u;
+   }
+
+   return hash;
+}
+
+static unsigned int BotNameRand(void)
+{
+   // xorshift32; state is kept non-zero by BotNameSeedRandom()
+   unsigned int x = bot_name_rng_state;
+
+   x ^= x << 13;
+   x ^= x >> 17;
+   x ^= x << 5;
+   bot_name_rng_state = x;
+
+   return x;
+}
+
+static int BotNameRandomLong(int low, int high)
+{
+   if (low >= high)
+      return low;
+
+   return low + (int)(BotNameRand() % (unsigned int)(high - low + 1));
+}
+
+static void BotNameSeedRandom(void)
+{
+   const char *mapname = STRING(gpGlobals->mapname);
+   double now = UTIL_GetSecs();
+   unsigned int seed;
+
+   // Map name, wall clock, generation counter, and this process's address
+   // space all contribute.  A fast map restart still changes the order.
+   seed = BotNameHashString(mapname);
+   seed ^= (unsigned int)(now * 1000000.0);
+   seed ^= (unsigned int)now;
+   seed ^= bot_name_bag_generation * 2654435761u;
+   seed ^= (unsigned int)(size_t)&bot_name_bag;
+
+   if (seed == 0)
+      seed = 0x9E3779B9u;
+
+   bot_name_rng_state = seed;
+
+   // Warm up so the first few draws are already well mixed.
+   BotNameRand();
+   BotNameRand();
+   BotNameRand();
+   BotNameRand();
+}
+
+void BotNameBagReset(void)
+{
+   bot_name_bag_count = 0;
+   bot_name_bag_pos = 0;
+   bot_name_bag_total = -1;
+   bot_name_bag_generation++;
+   bot_name_seed_pending = 1;
+}
+
+static void BotNameBagRefill(void)
+{
+   int i;
+
+   if (bot_name_seed_pending)
+   {
+      BotNameSeedRandom();
+      bot_name_seed_pending = 0;
+   }
+
+   bot_name_bag_total = number_names;
+   bot_name_bag_count = number_names;
+   bot_name_bag_pos = 0;
+
+   for (i = 0; i < number_names; i++)
+      bot_name_bag[i] = i;
+
+   // Fisher-Yates shuffle
+   for (i = number_names - 1; i > 0; i--)
+   {
+      int j = BotNameRandomLong(0, i);
+      int tmp = bot_name_bag[i];
+      bot_name_bag[i] = bot_name_bag[j];
+      bot_name_bag[j] = tmp;
+   }
+}
+
+static qboolean BotNameIsUsed(int name_index)
+{
+   int index;
+   edict_t *pPlayer;
+
+   for (index = 1; index <= gpGlobals->maxClients; index++)
+   {
+      pPlayer = INDEXENT(index);
+
+      if (pPlayer && !pPlayer->free && !FBitSet(pPlayer->v.flags, FL_PROXY))
+      {
+         const char * netname = STRING(pPlayer->v.netname);
+
+         //check if bot name is [lvlX]name format...
+         if (strncmp(netname, "[lvl", 4) == 0 && netname[4] >= '1' && netname[4] <= '5' && netname[5] == ']')
+            netname += 6;
+
+         if (strcmp(bot_names[name_index], netname) == 0)
+            return TRUE;
+      }
+   }
+
+   return FALSE;
+}
+
 static void BotPickName( char *name_buffer, int sizeof_name_buffer )
 {
-   int name_index, index;
-   qboolean used;
-   edict_t *pPlayer;
-   int attempts = 0;
+   int name_index = -1;
+   int fallback = -1;
+   int tries;
 
    if (number_names == 0)
    {
@@ -363,48 +621,30 @@ static void BotPickName( char *name_buffer, int sizeof_name_buffer )
       return;
    }
 
-   name_index = RANDOM_LONG2(1, number_names) - 1;  // zero based
+   if (bot_name_bag_total != number_names || bot_name_bag_pos >= bot_name_bag_count)
+      BotNameBagRefill();
 
-   // check make sure this name isn't used
-   used = TRUE;
-
-   while (used)
+   // Draw from the shuffled bag.  If a name is currently held by a human or
+   // another bot, skip it and keep drawing so we don't hand out duplicates.
+   for (tries = 0; tries < number_names; tries++)
    {
-      used = FALSE;
+      if (bot_name_bag_pos >= bot_name_bag_count)
+         BotNameBagRefill();
 
-      for (index = 1; index <= gpGlobals->maxClients; index++)
-      {
-         pPlayer = INDEXENT(index);
+      name_index = bot_name_bag[bot_name_bag_pos++];
 
-         if (pPlayer && !pPlayer->free && !FBitSet(pPlayer->v.flags, FL_PROXY))
-         {
-            const char * netname = STRING(pPlayer->v.netname);
+      if (!BotNameIsUsed(name_index))
+         break;
 
-            //check if bot name is [lvlX]name format...
-            if (strncmp(netname, "[lvl", 4) == 0 && netname[4] >= '1' && netname[4] <= '5' && netname[5] == ']')
-               netname += 6;
+      if (fallback < 0)
+         fallback = name_index;
 
-            if (strcmp(bot_names[name_index], netname) == 0)
-            {
-               used = TRUE;
-               break;
-            }
-         }
-      }
-
-      if (used)
-      {
-         name_index++;
-
-         if (name_index == number_names)
-            name_index = 0;
-
-         attempts++;
-
-         if (attempts == number_names)
-            used = FALSE;  // break out of loop even if already used
-      }
+      name_index = -1;
    }
+
+   // Every configured name is in use; fall back to a random one.
+   if (name_index < 0)
+      name_index = (fallback >= 0) ? fallback : RANDOM_LONG2(0, number_names - 1);
 
    safe_strcopy(name_buffer, sizeof_name_buffer, bot_names[name_index]);
 }
@@ -870,8 +1110,6 @@ static int BotCreate_CreateFakeClient(char *c_name, char *c_skin,
    char *infobuffer;
    int clientIndex;
 
-   UTIL_ConsolePrintf("Creating bot...\n");
-
    int index = 0;
    while ((index < 32) && (bots[index].is_used))
       index++;
@@ -881,6 +1119,8 @@ static int BotCreate_CreateFakeClient(char *c_name, char *c_skin,
       UTIL_ConsolePrintf("Can't create bot!\n");
       return -1;
    }
+
+   UTIL_ConsolePrintf("jk_botti: adding bot...\n");
 
    // create the player entity by calling MOD's player function
    // (from LINK_ENTITY_TO_CLASS for player object)
@@ -972,6 +1212,53 @@ static void BotCreate_InitializeState(int index, edict_t *BotEnt,
    pBot.f_bot_chat_time = gpGlobals->time;
    pBot.b_bot_endgame = FALSE;
 
+   // Personality: randomize on (re)create for variety (avoid "all normal").
+   pBot.personality = RANDOM_LONG2(0, PERSONALITY_COUNT - 1);
+   pBot.pFollowTarget = NULL;
+   pBot.b_following = FALSE;
+   pBot.f_follow_command_time = 0.0f;
+   pBot.b_direct_move = FALSE;
+   pBot.v_direct_move_goal = Vector(0,0,0);
+   pBot.f_direct_move_block_time = 0.0f;
+   // Initial creation: join/class not sent yet (BotSpawnInit may adjust if already on team)
+   pBot.ctf_team_sent = FALSE;
+   pBot.ctf_class_sent = FALSE;
+   pBot.ctf_class_retries = 0;
+   pBot.ctf_join_retry_time = 0.0f;
+   if (pBot.ctf_desired_team == 0)
+   {
+      int t1 = 0, t2 = 0;
+      if (g_is_ctf_map)
+      {
+         for (int ci = 1; ci <= gpGlobals->maxClients; ci++)
+         {
+            edict_t *cl = INDEXENT(ci);
+            if (FNullEnt(cl) || cl->free || !(cl->v.flags & FL_CLIENT))
+               continue;
+            int ct = (int)cl->v.team;
+            if (ct != 1 && ct != 2)
+            {
+               char tname[32] = {0};
+               UTIL_GetTeam(cl, tname, sizeof(tname));
+               if (!stricmp(tname, "black mesa")) ct = 1;
+               else if (!stricmp(tname, "opposing force")) ct = 2;
+            }
+            if (ct == 1) t1++;
+            else if (ct == 2) t2++;
+         }
+         if (t1 < t2) pBot.ctf_desired_team = 1;
+         else if (t2 < t1) pBot.ctf_desired_team = 2;
+         else pBot.ctf_desired_team = (RANDOM_LONG2(1,100) <= 50) ? 1 : 2;
+      }
+      else
+      {
+         pBot.ctf_desired_team = (RANDOM_LONG2(1,100) <= 50) ? 1 : 2;
+      }
+   }
+   pBot.ctf_role = 0; // 0=attacker, 1=defender (favor roaming/attacking over camping)
+   if (pBot.ctf_desired_class == 0)
+      pBot.ctf_desired_class = RANDOM_LONG2(1, 7);
+
    // use system wide timer for connection times
    // bot will stay 30-160 minutes
    pBot.stay_time = 60 * (double)RANDOM_FLOAT2(30, 160);
@@ -987,6 +1274,20 @@ void BotCreate( const char *skin, const char *name, int skill, int top_color, in
    char c_name[BOT_NAME_LEN];
    qboolean got_skill_arg = FALSE;
    char c_topcolor[4], c_bottomcolor[4];
+
+   // On CTF maps, use OP4 CTF character models (ctf_barney, ctf_gina, etc.) so the game
+   // engine associates the model with the team properly after jointeam/selectchar.
+   if (g_is_ctf_map && (skin == NULL || skin[0] == '\0'))
+   {
+      static int next_ctf_team = 1;
+      int ctf_team = next_ctf_team;
+      next_ctf_team = (next_ctf_team == 1) ? 2 : 1;
+
+      if (ctf_team == 2)
+         skin = "ctf_gina";   // Opposing Force
+      else
+         skin = "ctf_barney"; // Black Mesa
+   }
 
    BotCreate_SelectSkin(skin, c_skin, sizeof(c_skin));
 
@@ -1007,6 +1308,24 @@ void BotCreate( const char *skin, const char *name, int skill, int top_color, in
       return;
 
    BotCreate_InitializeState(index, BotEnt, c_skin, top_color, bottom_color, cfg_bot_index, skill);
+
+   // Ensure at least one active bot is a follower (dedicated human escort/squad).
+   {
+      int followers = 0;
+      int used_count = 0;
+      for (int bi = 0; bi < 32; bi++)
+      {
+         if (!bots[bi].is_used)
+            continue;
+         used_count++;
+         if (bots[bi].personality == PERSONALITY_FOLLOWER)
+            followers++;
+      }
+      if (used_count > 0 && followers == 0)
+         bots[index].personality = PERSONALITY_FOLLOWER;
+   }
+
+   UTIL_ConsolePrintf("jk_botti: bot \"%s\" personality: %s", c_name, BotPersonalityName(bots[index].personality));
 }
 
 
@@ -1139,10 +1458,8 @@ static qboolean BotFindItemCheckFuncLadder(bot_t &pBot, edict_t *pent,
       // find distance to item for later use...
       float distance = (vecEnd - vecStart).Length( );
 
-      // use the ladder about 100% of the time, if haven't
-      // used a ladder in at least 5 seconds...
-      if ((RANDOM_LONG2(1, 100) <= 100) &&
-          ((pBot.f_end_use_ladder_time + 5.0) < gpGlobals->time))
+      // Recently used a ladder? avoid repeatedly fixating on the same ladder entity.
+      if ((pBot.f_end_use_ladder_time + 5.0) < gpGlobals->time)
       {
          // if close to ladder...
          if (distance < 100)
@@ -1150,11 +1467,10 @@ static qboolean BotFindItemCheckFuncLadder(bot_t &pBot, edict_t *pent,
             // don't avoid walls for a while
             pBot.f_dont_avoid_wall_time = gpGlobals->time + 5.0;
          }
-
-         return TRUE;
       }
    }
 
+   // Never treat ladders as pickup items; waypoint navigation handles ladder use.
    return FALSE;
 }
 
@@ -1982,7 +2298,60 @@ static void BotWanderHandleStuck(bot_t &pBot, float moved_distance)
       pBot.f_dont_avoid_wall_time = gpGlobals->time + 1.0;
       pBot.f_look_for_waypoint_time = gpGlobals->time + 1.0;
 
-      if (BotCanJumpUp( pBot, &bCrouchJump ))  // can the bot jump onto something?
+      // If stuck during direct hone-in (flag carry/follow), clear direct move so we
+      // can recover via waypoint nav or random turn instead of pushing the wall forever
+      if (pBot.b_direct_move)
+      {
+         pBot.b_direct_move = FALSE;
+         pBot.waypoint_goal = -1;
+         pBot.wpt_goal_type = WPT_GOAL_NONE;
+      }
+
+      // Bot is going nowhere: drop a waypoint right here so the nav graph has a
+      // node at this spot and the bot can find its way out next time round.
+      // (this is the "auto waypoint while walking" behaviour - without it a bot
+      //  that is stuck in a corner stays stuck forever)
+      {
+         qboolean near_wp = FALSE;
+         for (int i = 0; i < num_waypoints; i++)
+         {
+            if (waypoints[i].flags & W_FL_DELETED) continue;
+            if ((waypoints[i].origin - pEdict->v.origin).Length() < 150.0f)
+            {
+               near_wp = TRUE;
+               break;
+            }
+         }
+         if (!near_wp)
+         {
+            WaypointAddAt(pEdict);
+            BotTrace(pBot, "stuck: added waypoint here to escape");
+         }
+      }
+
+      // Flag carrier stuck: try backing up and strafing to get unstuck
+      if (pBot.wpt_goal_type == WPT_GOAL_FLAG_GOAL || pBot.b_was_carrying_enemy_flag)
+      {
+         pBot.f_ctf_stuck_time = gpGlobals->time;
+         // Back up for 0.5 seconds
+         pBot.f_move_speed = -pBot.f_max_speed * 0.5f;
+         pBot.b_not_maxspeed = TRUE;
+         pBot.f_strafe_direction = (RANDOM_LONG2(0,1) ? 1.0f : -1.0f);
+         pBot.f_strafe_time = gpGlobals->time + 0.5f;
+         return;
+      }
+
+      // Low obstacle (ladder base, crate, small ledge) right in front? Hop it.
+      // The sensors tell us whether the blocker is low enough to step over.
+      if ((pBot.f_jump_time + 1.0) <= gpGlobals->time &&
+          pBot.sensor_fwd < 100.0f && pBot.sensor_low[0])
+      {
+         pBot.f_jump_time = gpGlobals->time;
+         pEdict->v.button |= IN_JUMP;   // hop over it
+         pBot.f_move_speed = pBot.f_max_speed;
+         pBot.b_not_maxspeed = FALSE;
+      }
+      else if (BotCanJumpUp( pBot, &bCrouchJump ))  // can the bot jump onto something?
       {
          if ((pBot.f_jump_time + 2.0) <= gpGlobals->time)
          {
@@ -2020,20 +2389,84 @@ static void BotWanderHandleStuck(bot_t &pBot, float moved_distance)
 
 static void BotWanderFreeRoam(bot_t &pBot, float moved_distance)
 {
+   edict_t *pEdict = pBot.pEdict;
+
    if (pBot.b_in_water)  // check if the bot is underwater...
    {
       BotUnderWater( pBot );
    }
 
    qboolean found_waypoint = FALSE;
+   pBot.b_direct_move = FALSE;
 
-   // if the bot is not trying to get to something AND
-   // it is time to look for a waypoint AND
-   // there are waypoints in this level...
+   // Remember follow state across goal selection in case combat redirects.
+   qboolean was_following = pBot.b_following;
 
-   if ((pBot.pBotPickupItem == NULL) &&
-       (pBot.f_look_for_waypoint_time <= gpGlobals->time) &&
-       (num_waypoints != 0))
+   // Follow/CTF goal selection takes priority over random waypoint wandering.
+   // On CTF maps: CTF flag objectives. On all maps: follow mode. On DM maps: item scavenging (health/armor/ammo).
+   if (g_is_ctf_map || pBot.b_following)
+   {
+      // BotFindWaypointGoal sets waypoint_goal (for waypoint nav) OR
+      // b_direct_move/v_direct_move_goal (for direct hone-in fallback).
+      BotFindWaypointGoal(pBot);
+
+      // If we were following and goal selection didn't clear us, preserve follow.
+      if (was_following && !pBot.b_following)
+         pBot.b_following = TRUE;
+   }
+   else if (!g_is_ctf_map && !pBot.b_following)
+   {
+      // Regular DM: item scavenging goals via waypoints (health, armor, ammo, weapons)
+      int item_index = -1;
+      int item_goal_type = 0;
+      float item_mindist = WAYPOINT_UNREACHABLE;
+
+      edict_t *pTrackSoundEdict = NULL;
+
+      if (!pBot.b_low_health && pBot.b_has_enough_ammo_for_good_weapon
+          && !pBot.b_only_has_weak_weapons)
+      {
+         BotFindWaypointGoalTrackSound(pBot, pTrackSoundEdict, item_index, item_mindist, item_goal_type);
+      }
+
+      if (item_index == -1)
+      {
+         BotFindWaypointGoalSearchHealthArmor(pBot, item_index, item_mindist, item_goal_type);
+      }
+
+      if (item_index == -1)
+      {
+         BotFindWaypointGoalSearchWeaponAmmo(pBot, item_index, item_mindist, item_goal_type);
+      }
+
+      if (item_index != -1)
+      {
+         pBot.wpt_goal_type = item_goal_type;
+         pBot.waypoint_goal = item_index;
+         pBot.b_direct_move = FALSE;
+         BotTrace(pBot, "dm item goal: %s wpt=%d", BotTraceGoalTypeName(item_goal_type), item_index);
+      }
+   }
+
+   // If a waypoint goal was set (CTF flag, DM item, or random location), use waypoint nav.
+   if (pBot.waypoint_goal != -1)
+   {
+      if ((pBot.pBotPickupItem == NULL) &&
+          (pBot.f_look_for_waypoint_time <= gpGlobals->time) &&
+          (num_waypoints != 0))
+      {
+         found_waypoint = BotHeadTowardWaypoint(pBot);
+      }
+   }
+   // Else if a direct hone-in goal was set (no waypoint path available), use direct movement.
+   else if (pBot.b_direct_move)
+   {
+      // go straight to direct hone-in logic below
+   }
+   // Else random waypoint wandering.
+   else if ((pBot.pBotPickupItem == NULL) &&
+            (pBot.f_look_for_waypoint_time <= gpGlobals->time) &&
+            (num_waypoints != 0))
    {
       found_waypoint = BotHeadTowardWaypoint(pBot);
    }
@@ -2069,27 +2502,350 @@ static void BotWanderFreeRoam(bot_t &pBot, float moved_distance)
       }
    }
 
-   // if the bot isn't headed toward a waypoint...
-   if (found_waypoint == FALSE)
+   // Direct hone-in for follow/CTF: ensure fast pursuit even if waypoint nav is stuck
+   qboolean prefer_direct = FALSE;
+   if (pBot.b_direct_move)
+   {
+      prefer_direct = pBot.b_following ||
+         (pBot.wpt_goal_type >= WPT_GOAL_FLAG && pBot.wpt_goal_type <= WPT_GOAL_FLAG_DEFEND) ||
+         (pBot.wpt_goal_type == WPT_GOAL_LOCATION);
+   }
+
+   // IMPORTANT: when waypoint navigation is working we must NOT override ideal_yaw.
+   // Forcing the heading at the target every frame makes bots walk straight into
+   // walls/corners instead of following the route. Direct movement is only a
+   // fallback for when there is no usable waypoint route.
+   if (prefer_direct && found_waypoint)
+   {
+      // waypoint nav is in charge of steering - only make sure we keep moving
+      if (pBot.wpt_goal_type == WPT_GOAL_FLAG_GOAL ||
+          pBot.wpt_goal_type == WPT_GOAL_FLAG ||
+          pBot.wpt_goal_type == WPT_GOAL_FLAG_RETURN)
+      {
+         pBot.f_move_speed = pBot.f_max_speed;
+         pBot.b_not_maxspeed = FALSE;
+         pBot.f_pause_time = 0.0f;
+      }
+      else if (pBot.b_following)
+      {
+         pBot.f_move_speed = pBot.f_max_speed;
+         pBot.b_not_maxspeed = FALSE;
+         pBot.f_pause_time = 0.0f;
+      }
+   }
+   else if (prefer_direct)
+   {
+      Vector to = pBot.v_direct_move_goal - pBot.pEdict->v.origin;
+      to.z = 0;
+      float dist = to.Length();
+
+      qboolean have_enemy_flag = (pBot.wpt_goal_type == WPT_GOAL_FLAG_GOAL);   // carrying enemy flag home
+      qboolean going_for_enemy_flag = (pBot.wpt_goal_type == WPT_GOAL_FLAG);   // enemy flag available
+      qboolean returning_own_flag = (pBot.wpt_goal_type == WPT_GOAL_FLAG_RETURN); // return dropped own flag
+
+      // Can we actually SEE the target? If not, a straight-line dash would just
+      // wedge the bot in a wall or against a ramp - let the waypoint route work.
+      // Close by we always try, so the bot can step onto/onto the flag itself.
+      qboolean target_visible = TRUE;
+      if (dist > 250.0f)
+      {
+         TraceResult tr;
+         Vector v_src = pEdict->v.origin + pEdict->v.view_ofs;
+         Vector v_dst = pBot.v_direct_move_goal + Vector(0, 0, 16);
+         UTIL_TraceLine(v_src, v_dst, dont_ignore_monsters, pEdict->v.pContainingEntity, &tr);
+         if (tr.flFraction < 1.0f)
+            target_visible = FALSE;
+      }
+
+      qboolean wall_blocked = FALSE;
+
+      if (target_visible)
+      {
+         // Wall blocking: don't keep forcing ideal_yaw at the target (that makes
+         // bots push into walls forever) - turn along the wall and slide past it.
+         qboolean cornered = FALSE;
+         {
+            TraceResult tr;
+            if (BotCantMoveForward(pBot, &tr))
+            {
+               wall_blocked = TRUE;
+               pBot.f_direct_move_block_time = gpGlobals->time;
+
+               // Corner check: also blocked when trying to turn left or right?
+               TraceResult tr2;
+               Vector v_src = pEdict->v.origin + pEdict->v.view_ofs;
+               Vector v_fwd = UTIL_AnglesToForward(pEdict->v.v_angle);
+               Vector v_right = UTIL_AnglesToRight(pEdict->v.v_angle);
+               Vector v_left = v_src - v_right * 60.0f;
+               Vector v_left_end = v_left + v_fwd * 60.0f;
+               UTIL_TraceMove(v_left, v_left_end, dont_ignore_monsters, pEdict->v.pContainingEntity, &tr2);
+               if (tr2.flFraction < 1.0f)
+               {
+                  Vector v_right_start = v_src + v_right * 60.0f;
+                  Vector v_right_end = v_right_start + v_fwd * 60.0f;
+                  UTIL_TraceMove(v_right_start, v_right_end, dont_ignore_monsters, pEdict->v.pContainingEntity, &tr2);
+                  if (tr2.flFraction < 1.0f)
+                     cornered = TRUE; // blocked on both sides = corner
+               }
+            }
+         }
+
+         if (wall_blocked)
+         {
+            if (cornered || pBot.sensor_trapped)
+            {
+               // Boxed in: back out and turn towards the most open direction
+               float best = 0.0f;
+               int best_ray = -1;
+               for (int ri = 0; ri < BOT_SENSOR_RAYS; ri++)
+               {
+                  if (pBot.sensor_dist[ri] > best)
+                  {
+                     best = pBot.sensor_dist[ri];
+                     best_ray = ri;
+                  }
+               }
+               if (best_ray >= 0)
+               {
+                  // steer towards the most open ray (ray 0 is straight ahead)
+                  float rel = (360.0f / BOT_SENSOR_RAYS) * best_ray;
+                  pEdict->v.ideal_yaw += rel;
+                  BotFixIdealYaw(pEdict);
+               }
+               pBot.f_move_speed = -pBot.f_max_speed * 0.7f;
+               pBot.b_not_maxspeed = TRUE;
+               pBot.f_strafe_direction = 0.0f;
+               pBot.f_pause_time = 0.0f;
+               pBot.f_dont_avoid_wall_time = gpGlobals->time + 0.5f;
+               // forget current direct goal so we re-evaluate path next frame
+               pBot.b_direct_move = FALSE;
+            }
+            else
+            {
+               // Low obstacle (step/ledge) we can hop over? Then jump instead of sliding.
+               qboolean low_step = FALSE;
+               {
+                  TraceResult tr_low, tr_high;
+                  Vector v_src = pEdict->v.origin;
+                  Vector v_fwd = UTIL_AnglesToForward(pEdict->v.v_angle);
+                  UTIL_TraceMove(v_src, v_src + v_fwd * 40, dont_ignore_monsters, pEdict->v.pContainingEntity, &tr_low);
+                  UTIL_TraceMove(v_src + Vector(0,0,40), v_src + v_fwd * 40 + Vector(0,0,40), dont_ignore_monsters, pEdict->v.pContainingEntity, &tr_high);
+                  if (tr_low.flFraction < 1.0f && tr_high.flFraction >= 1.0f)
+                     low_step = TRUE;
+               }
+
+               if (low_step && (pBot.f_jump_time + 1.0) <= gpGlobals->time)
+               {
+                  pBot.f_jump_time = gpGlobals->time;
+                  pEdict->v.button |= IN_JUMP;
+                  pBot.f_move_speed = pBot.f_max_speed;
+                  pBot.b_not_maxspeed = FALSE;
+                  pBot.f_pause_time = 0.0f;
+               }
+               else
+               {
+                  // Use the sensor picture: head towards whichever side is more
+                  // open, so the choice matches what the bot actually sees.
+                  if (pBot.sensor_left > pBot.sensor_right + 30.0f)
+                  {
+                     pBot.pEdict->v.ideal_yaw += 35.0f;
+                     BotFixIdealYaw(pBot.pEdict);
+                     pBot.f_strafe_direction = 1.0f;
+                  }
+                  else if (pBot.sensor_right > pBot.sensor_left + 30.0f)
+                  {
+                     pBot.pEdict->v.ideal_yaw -= 35.0f;
+                     BotFixIdealYaw(pBot.pEdict);
+                     pBot.f_strafe_direction = -1.0f;
+                  }
+                  else
+                  {
+                     TraceResult tr;
+                     if (BotCantMoveForward(pBot, &tr))
+                        BotTurnAtWall(pBot, &tr, TRUE);
+                     pBot.f_strafe_direction = (RANDOM_LONG2(0,1) ? 1.0f : -1.0f);
+                  }
+                  pBot.f_strafe_time = gpGlobals->time + 0.3f;
+                  pBot.f_move_speed = pBot.f_max_speed * 0.6f;
+                  pBot.b_not_maxspeed = TRUE;
+                  pBot.f_pause_time = 0.0f;
+                  pBot.f_dont_avoid_wall_time = gpGlobals->time + 0.3f;
+               }
+            }
+         }
+         else
+         {
+            Vector ang = UTIL_VecToAngles(pBot.v_direct_move_goal - pBot.pEdict->v.origin);
+            pBot.pEdict->v.ideal_yaw = ang.y;
+            BotFixIdealYaw(pBot.pEdict);
+         }
+      }
+      else
+      {
+         // No line of sight: do not push straight at the target. Move carefully
+         // and let the waypoint route (or wall avoidance) find a way around.
+         pBot.f_move_speed = pBot.f_max_speed * 0.5f;
+         pBot.b_not_maxspeed = TRUE;
+         pBot.f_pause_time = 0.0f;
+      }
+
+      // final approach onto a flag: beeline in so we touch/pick up/cap the flag
+      // instead of orbiting it.
+      if (dist < 180.0f && (going_for_enemy_flag || returning_own_flag || have_enemy_flag))
+      {
+         pBot.f_move_speed = pBot.f_max_speed;
+         pBot.b_not_maxspeed = FALSE;
+         pBot.f_strafe_direction = 0.0f;
+         pBot.f_pause_time = 0.0f;
+         if (target_visible)
+         {
+            Vector ang = UTIL_VecToAngles(pBot.v_direct_move_goal - pBot.pEdict->v.origin);
+            pBot.pEdict->v.ideal_yaw = ang.y;
+            BotFixIdealYaw(pBot.pEdict);
+         }
+         // don't let wall-avoidance logic turn this into a whirlpool around the flag
+         wall_blocked = FALSE;
+      }
+      else if (dist > 80.0f)
+      {
+         // steer directly toward target for responsive follow/flag running
+         if (!wall_blocked && target_visible)
+         {
+            pBot.f_move_speed = pBot.f_max_speed;
+            pBot.b_not_maxspeed = FALSE;
+            pBot.f_strafe_direction = 0.0f;
+            pBot.f_strafe_time = gpGlobals->time + 0.2f;
+         }
+         pBot.f_pause_time = 0.0f; // don't freeze while following/objectives
+      }
+      else if (pBot.b_following)
+      {
+         // close to follow target: slow down but keep tracking (don't freeze)
+         pBot.f_move_speed = 60.0f;
+         pBot.b_not_maxspeed = TRUE;
+         pBot.f_strafe_direction = 0.0f;
+         pBot.f_pause_time = 0.0f;
+      }
+      else if (have_enemy_flag || going_for_enemy_flag || returning_own_flag)
+      {
+         // CTF flag: be THIRSTY for it like armor/health. Run full speed right
+         // into it so the engine registers touch/pickup/return. Don't slow down or stop.
+         pBot.f_move_speed = pBot.f_max_speed;
+         pBot.b_not_maxspeed = FALSE;
+         pBot.f_strafe_direction = 0.0f;
+         pBot.f_pause_time = 0.0f;
+      }
+      else
+      {
+         // close to CTF escort/defend goal or generic location: stop briefly then re-evaluate
+         pBot.f_move_speed = 0.0f;
+         pBot.b_direct_move = FALSE; // clear so next frame can re-evaluate or wander
+      }
+
+      // wall avoidance during direct hone-in so bots don't walk into walls and freeze
+      if (!(dist < 180.0f && (going_for_enemy_flag || returning_own_flag || have_enemy_flag)))
+         BotWanderCheckWalls(pBot, moved_distance);
+   }
+   else if (found_waypoint == FALSE)
    {
       BotWanderCheckWalls(pBot, moved_distance);
    }
 
    // check if bot is on a ladder and has been on a ladder for
    // more than 5 seconds...
-   if (pBot.b_on_ladder && (pBot.f_start_use_ladder_time > 0.0f) &&
-       ((pBot.f_start_use_ladder_time + 5.0) <= gpGlobals->time))
    {
-      // bot is stuck on a ladder...
-      BotTrace(pBot, "ladder: stuck 5s wpt=%d p=%.0f,%.0f,%.0f",
-         pBot.curr_waypoint_index,
-         pBot.pEdict->v.origin.x, pBot.pEdict->v.origin.y, pBot.pEdict->v.origin.z);
-      BotRandomTurn(pBot);
+      int bot_index = &pBot - bots;
+      static int s_ladder_stuck_count[32];
+      static float s_ladder_avoid_until[32];
 
-      // don't look for items for 2 seconds
-      pBot.f_find_item = gpGlobals->time + 2.0;
+      if (pBot.b_on_ladder && (pBot.f_start_use_ladder_time > 0.0f) &&
+          ((pBot.f_start_use_ladder_time + 5.0) <= gpGlobals->time))
+      {
+         if (bot_index >= 0 && bot_index < 32)
+         {
+            s_ladder_stuck_count[bot_index]++;
+            // After repeated failures, give up on ladders for a while and focus elsewhere.
+            if (s_ladder_stuck_count[bot_index] >= 2)
+               s_ladder_avoid_until[bot_index] = gpGlobals->time + 20.0f;
+            else
+               s_ladder_avoid_until[bot_index] = gpGlobals->time + 8.0f;
+         }
 
-      pBot.f_start_use_ladder_time = 0.0;  // reset start ladder time
+         // bot is stuck on a ladder - try to dismount/unstick and abandon this ladder.
+         BotTrace(pBot, "ladder: stuck 5s wpt=%d p=%.0f,%.0f,%.0f (give up/avoid)",
+            pBot.curr_waypoint_index,
+            pBot.pEdict->v.origin.x, pBot.pEdict->v.origin.y, pBot.pEdict->v.origin.z);
+
+         // Mark current ladder waypoint as bad approach (often wrong side/backside) to avoid refunneling.
+         if (pBot.curr_waypoint_index >= 0)
+         {
+            for (int bli = 0; bli < 4; bli++)
+            {
+               if (pBot.bad_ladder_wpt[bli] == pBot.curr_waypoint_index || pBot.f_bad_ladder_wpt_until[bli] <= gpGlobals->time)
+               {
+                  pBot.bad_ladder_wpt[bli] = pBot.curr_waypoint_index;
+                  pBot.f_bad_ladder_wpt_until[bli] = gpGlobals->time + 12.0f;
+                  break;
+               }
+               if (bli == 3)
+               { // replace oldest
+                  int oldest = 0;
+                  for (int bj = 1; bj < 4; bj++)
+                     if (pBot.f_bad_ladder_wpt_until[bj] < pBot.f_bad_ladder_wpt_until[oldest]) oldest = bj;
+                  pBot.bad_ladder_wpt[oldest] = pBot.curr_waypoint_index;
+                  pBot.f_bad_ladder_wpt_until[oldest] = gpGlobals->time + 12.0f;
+               }
+            }
+         }
+         pBot.ladder_approach_wpt = -1;
+         pBot.f_ladder_approach_start = 0.0f;
+
+         // Try to break out: move off and turn away instead of re-trying the same side.
+         pEdict->v.button |= IN_MOVELEFT;
+         pEdict->v.button |= IN_BACK;
+         if (pBot.ladder_dir != LADDER_DOWN)
+            pEdict->v.button |= IN_JUMP;
+         BotRandomTurn(pBot);
+         pBot.ladder_dir = LADDER_UNKNOWN;
+         pBot.b_on_ladder = FALSE;
+         pBot.f_dont_avoid_wall_time = gpGlobals->time + 1.5f;
+         pBot.f_move_speed = pBot.f_max_speed;
+
+         // Avoid immediately reusing ladders and drop ladder/waypoint fixation.
+         pBot.f_end_use_ladder_time = gpGlobals->time + 12.0f;
+         pBot.curr_waypoint_index = -1;
+         pBot.prev_waypoint_index[0] = -1;
+         pBot.waypoint_goal = -1;
+         if (pBot.wpt_goal_type == WPT_GOAL_LOCATION)
+            pBot.wpt_goal_type = WPT_GOAL_NONE;
+         pBot.f_look_for_waypoint_time = gpGlobals->time + 1.0f;
+
+         // Focus on other goals/items instead of obsessing over this ladder.
+         pBot.f_find_item = gpGlobals->time + 0.5f;
+
+         pBot.f_start_use_ladder_time = 0.0f;  // reset; will be set when ladder use resumes
+      }
+      else if (pBot.b_on_ladder)
+      {
+         // If currently avoiding ladders due to repeated failures, dismount quickly.
+         if (bot_index >= 0 && bot_index < 32 && s_ladder_avoid_until[bot_index] > gpGlobals->time)
+         {
+            pEdict->v.button |= IN_BACK;
+            pEdict->v.button |= IN_MOVELEFT;
+            pBot.ladder_dir = LADDER_UNKNOWN;
+            pBot.f_end_use_ladder_time = gpGlobals->time + 5.0f;
+         }
+      }
+      else
+      {
+         // Not on ladder: decay repeated-failure count over time when avoidance expires.
+         if (bot_index >= 0 && bot_index < 32 &&
+             s_ladder_avoid_until[bot_index] <= gpGlobals->time &&
+             s_ladder_stuck_count[bot_index] > 0)
+         {
+            s_ladder_stuck_count[bot_index] = 0;
+         }
+      }
    }
 
    BotWanderHandleStuck(pBot, moved_distance);
@@ -2539,9 +3295,42 @@ static qboolean BotRandomMovementHandlePending(bot_t &pBot)
 }
 
 
+static qboolean BotIsCarryingEnemyFlag_CTF(const bot_t &pBot)
+{
+   if (!g_is_ctf_map || !pBot.pEdict)
+      return FALSE;
+
+   int my_team = (int)pBot.pEdict->v.team;
+   edict_t *p = NULL;
+   while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+   {
+      if (p->v.owner != pBot.pEdict)
+         continue;
+      const char *mdl = STRING(p->v.model);
+      int flag_team = (mdl && strstr(mdl, "mil_")) ? 2 : 1;
+      if (my_team >= 1 && my_team <= 2)
+      {
+         if (flag_team != my_team)
+            return TRUE;
+      }
+      else
+      {
+         // fallback: treat carried flag as enemy flag if different from common assumption
+         return TRUE;
+      }
+   }
+   return FALSE;
+}
+
 static qboolean BotRandomMovementCanStart(bot_t &pBot)
 {
    edict_t *pEdict = pBot.pEdict;
+
+   // short spawn settle: only suppress immediate jump-spam at spawn, then let bots move
+   if (gpGlobals->time < pBot.f_create_time + 1.5f)
+      return FALSE;
+
+   // don't suppress random movement entirely - bots need to roam if no direct goal works
 
    // random jump or duck or longjump?
    if (pBot.f_random_jump_time > gpGlobals->time ||
@@ -2623,9 +3412,17 @@ static void BotDoRandomMovement_EvaluateConditions(bot_t &pBot, float moved_dist
            (moved_distance >= 10.0f || pBot.pBotEnemy != NULL) && pBot.f_move_speed > 1.0f &&
             RANDOM_LONG2(1, 100) <= skill_settings[pBot.bot_skill].random_jump_frequency);
 
-   duck = (pBot.prev_random_type != 2 && pBot.f_random_duck_time <= gpGlobals->time &&
-           pBot.pBotEnemy != NULL &&
-           RANDOM_LONG2(1, 100) <= skill_settings[pBot.bot_skill].random_duck_frequency);
+   {
+      qboolean ctf_objective = g_is_ctf_map &&
+         (pBot.b_was_carrying_enemy_flag || pBot.wpt_goal_type == WPT_GOAL_FLAG_GOAL ||
+          pBot.wpt_goal_type == WPT_GOAL_FLAG || pBot.wpt_goal_type == WPT_GOAL_FLAG_RETURN ||
+          pBot.wpt_goal_type == WPT_GOAL_FLAG_ESCORT || pBot.wpt_goal_type == WPT_GOAL_FLAG_DEFEND);
+
+      duck = (!ctf_objective &&
+              pBot.prev_random_type != 2 && pBot.f_random_duck_time <= gpGlobals->time &&
+              pBot.pBotEnemy != NULL &&
+              RANDOM_LONG2(1, 100) <= skill_settings[pBot.bot_skill].random_duck_frequency);
+   }
 
    lj = (pBot.prev_random_type != 3 && pBot.b_longjump && pBot.f_combat_longjump <= gpGlobals->time && !pBot.b_combat_longjump &&
          skill_settings[pBot.bot_skill].can_longjump &&
@@ -2837,6 +3634,15 @@ static void BotThinkHandleEnemy_FindAndAim(bot_t &pBot)
 {
    edict_t *pEdict = pBot.pEdict;
 
+   // Flag carriers must prioritize getting the flag home over starting fights.
+   // They can still shoot if an enemy is already on them, but they should not
+   // go looking for new targets.
+   if (g_is_ctf_map && (pBot.b_was_carrying_enemy_flag || pBot.wpt_goal_type == WPT_GOAL_FLAG_GOAL))
+   {
+      if (pBot.pBotEnemy == NULL)
+         return;
+   }
+
    if(BotWeaponCanAttack(pBot, FALSE) &&
       ((pBot.b_has_enough_ammo_for_good_weapon && !pBot.b_low_health
         && !pBot.b_only_has_weak_weapons)
@@ -2914,6 +3720,9 @@ static qboolean BotThinkHandleEnemy(bot_t &pBot)
 
    BotDetonateSatchel(pBot);
 
+   // lay a trip mine at our feet when we are defending our base (OP4)
+   BotDeployTripmine(pBot);
+
    qboolean DidShootAtEnemy = FALSE;
 
    // does have an enemy?
@@ -2944,11 +3753,151 @@ static qboolean BotThinkHandleEnemy(bot_t &pBot)
 }
 
 
+static void BotAutoWaypointRepairIfStuck(bot_t &pBot, float moved_distance)
+{
+   extern qboolean g_auto_waypoint;
+   extern int num_waypoints;
+   extern WAYPOINT waypoints[MAX_WAYPOINTS];
+
+   if (!g_auto_waypoint)
+      return;
+
+   edict_t *pEdict = pBot.pEdict;
+   if (FNullEnt(pEdict) || pEdict->free)
+      return;
+   if (!IsAlive(pEdict))
+      return;
+   if (pBot.b_in_water || pBot.b_on_ladder || !pBot.b_on_ground)
+      return;
+
+   // Only try to self-repair when bot has no active navigation objective/path intent.
+   if (pBot.b_direct_move)
+      return;
+   if (pBot.waypoint_goal != -1 || pBot.wpt_goal_type != WPT_GOAL_NONE)
+      return;
+   if (pBot.pBotPickupItem != NULL)
+      return;
+
+   // Throttle per-bot to avoid waypoint spam.
+   int bot_index = &pBot - bots;
+   if (bot_index < 0 || bot_index >= 32)
+      return;
+   static float s_next_autowp_repair[32];
+   if (s_next_autowp_repair[bot_index] > gpGlobals->time)
+      return;
+
+   // Conditions that suggest "stuck/spinning/no path": no current waypoint, or very low movement.
+   qboolean no_curr_wp = (pBot.curr_waypoint_index == -1);
+   qboolean low_motion = (moved_distance <= 2.0f);
+   if (!no_curr_wp && !low_motion)
+      return;
+
+   // Don't add if there's already a waypoint very close.
+   for (int i = 0; i < num_waypoints; i++)
+   {
+      if (waypoints[i].flags & W_FL_DELETED) continue;
+      if ((waypoints[i].origin - pEdict->v.origin).Length() < 120.0f)
+      {
+         s_next_autowp_repair[bot_index] = gpGlobals->time + 3.0f;
+         return;
+      }
+   }
+
+   // Hard cap: avoid runaway growth from self-repair.
+   if (num_waypoints >= 400)
+   {
+      s_next_autowp_repair[bot_index] = gpGlobals->time + 10.0f;
+      return;
+   }
+
+   int new_wp = WaypointAddAt(pEdict);
+   if (new_wp >= 0)
+      WaypointSymmetrizeLinksFlat(new_wp);
+   BotTrace(pBot, "autowp: added local waypoint (no-goal/no-path repair)");
+   s_next_autowp_repair[bot_index] = gpGlobals->time + 5.0f;
+}
+
+static void BotAutoWaypointBreadcrumbTrail(bot_t &pBot, float moved_distance)
+{
+   extern qboolean g_auto_waypoint;
+   extern int num_waypoints;
+   extern WAYPOINT waypoints[MAX_WAYPOINTS];
+
+   if (!g_auto_waypoint)
+      return;
+
+   edict_t *pEdict = pBot.pEdict;
+   if (FNullEnt(pEdict) || pEdict->free || !IsAlive(pEdict))
+      return;
+   if (pBot.b_in_water || pBot.b_on_ladder || !pBot.b_on_ground)
+      return;
+   if (moved_distance < 6.0f)
+      return;
+   if (pBot.f_pause_time > gpGlobals->time)
+      return;
+
+   // Breadcrumb successful objective/follow trails (human-led or flag runs).
+   qboolean ctf_goal = (pBot.wpt_goal_type >= WPT_GOAL_FLAG && pBot.wpt_goal_type <= WPT_GOAL_FLAG_DEFEND);
+   qboolean follow_goal = pBot.b_following;
+   qboolean human_trail = (pBot.b_direct_move && pBot.wpt_goal_type == WPT_GOAL_LOCATION &&
+                           !pBot.b_following && FNullEnt(pBot.pBotEnemy));
+   // Only when moving with intent (CTF objective, following, or active trail/direct objective).
+   if (!ctf_goal && !follow_goal && !(human_trail && g_is_ctf_map))
+      return;
+
+   int bot_index = &pBot - bots;
+   if (bot_index < 0 || bot_index >= 32)
+      return;
+
+   static Vector s_last_crumb[32];
+   static float s_next_crumb_time[32];
+   static qboolean s_have_crumb[32];
+
+   if (s_next_crumb_time[bot_index] > gpGlobals->time)
+      return;
+
+   if (num_waypoints >= 700)
+   {
+      s_next_crumb_time[bot_index] = gpGlobals->time + 8.0f;
+      return;
+   }
+
+   Vector origin = pEdict->v.origin;
+   if (s_have_crumb[bot_index] && (origin - s_last_crumb[bot_index]).Length() < 220.0f)
+      return;
+
+   for (int i = 0; i < num_waypoints; i++)
+   {
+      if (waypoints[i].flags & W_FL_DELETED) continue;
+      if ((waypoints[i].origin - origin).Length() < 140.0f)
+      {
+         s_last_crumb[bot_index] = origin;
+         s_have_crumb[bot_index] = TRUE;
+         s_next_crumb_time[bot_index] = gpGlobals->time + 1.5f;
+         return;
+      }
+   }
+
+   int new_wp = WaypointAddAt(pEdict);
+   if (new_wp >= 0)
+      WaypointSymmetrizeLinksFlat(new_wp);
+   BotTrace(pBot, "autowp: breadcrumb trail waypoint");
+   s_last_crumb[bot_index] = origin;
+   s_have_crumb[bot_index] = TRUE;
+   s_next_crumb_time[bot_index] = gpGlobals->time + 2.0f;
+}
+
 static void BotThinkHandleNavigation(bot_t &pBot, qboolean did_shoot, float moved_distance)
 {
    edict_t *pEdict = pBot.pEdict;
 
-   if(did_shoot)
+   // Primary directive: if the bot has a CTF objective or is following someone,
+   // keep moving towards it even while shooting. Standing still to fight is what
+   // stops bots from ever reaching the flag.
+   qboolean objective_move = (pBot.b_following ||
+                              (pBot.wpt_goal_type >= WPT_GOAL_FLAG && pBot.wpt_goal_type <= WPT_GOAL_FLAG_DEFEND));
+
+   if(did_shoot && !objective_move)
    {
       // do nothing
    }
@@ -3066,10 +4015,119 @@ static void BotThinkAdjustSpeedForWaypoint(bot_t &pBot)
 }
 
 
+//
+// ---------------------------------------------------------------------------
+// Local obstacle sensors.
+//
+// Every bot casts a ring of rays around itself each think frame. The rays give
+// a shared, consistent picture of the local geometry: what is straight ahead,
+// what is low enough to step/jump over, and whether the bot is boxed in.
+//
+// With that picture the bot can make sensible decisions instead of walking
+// into walls: steer towards the open side, hop low steps, and back out of
+// dead ends. It is also what the "going nowhere" detection is based on.
+// ---------------------------------------------------------------------------
+
+#define BOT_SENSOR_RANGE  320.0f   // how far a ray looks
+#define BOT_SENSOR_STEP   40.0f    // obstacles below this height can be stepped/jumped
+
+static void BotUpdateSensors(bot_t &pBot)
+{
+   edict_t *pEdict = pBot.pEdict;
+   if (!pEdict)
+      return;
+
+   Vector v_src = pEdict->v.origin;
+   float yaw = pEdict->v.v_angle.y;
+
+   int blocked_sides = 0;
+
+   for (int i = 0; i < BOT_SENSOR_RAYS; i++)
+   {
+      // rays spread evenly around the bot
+      float ang = yaw + (360.0f / BOT_SENSOR_RAYS) * i;
+      Vector v_dir;
+      ang = UTIL_WrapAngle(ang);
+      v_dir.x = sin(ang * (M_PI / 180.0f));
+      v_dir.y = cos(ang * (M_PI / 180.0f));
+      v_dir.z = 0;
+
+      // trace at body height and at low height
+      TraceResult tr_body, tr_low;
+      Vector v_end = v_src + v_dir * BOT_SENSOR_RANGE;
+      UTIL_TraceMove(v_src + Vector(0, 0, 24), v_end + Vector(0, 0, 24), dont_ignore_monsters,
+                     pEdict->v.pContainingEntity, &tr_body);
+      UTIL_TraceMove(v_src + Vector(0, 0, 4), v_end + Vector(0, 0, 4), dont_ignore_monsters,
+                     pEdict->v.pContainingEntity, &tr_low);
+
+      float d_body = (tr_body.flFraction >= 1.0f) ? BOT_SENSOR_RANGE : tr_body.flFraction * BOT_SENSOR_RANGE;
+
+      // low obstacle? body blocked but a low trace gets further
+      pBot.sensor_low[i] = FALSE;
+      if (d_body < BOT_SENSOR_RANGE)
+      {
+         float d_low = (tr_low.flFraction >= 1.0f) ? BOT_SENSOR_RANGE : tr_low.flFraction * BOT_SENSOR_RANGE;
+         if (d_low > d_body + 20.0f)
+            pBot.sensor_low[i] = TRUE;
+      }
+
+      pBot.sensor_dist[i] = d_body;
+
+      // count how many directions are blocked close by
+      if (d_body < 120.0f)
+         blocked_sides++;
+   }
+
+   // straight ahead / left / right (rays are 30 degrees apart)
+   pBot.sensor_fwd   = pBot.sensor_dist[0];
+   pBot.sensor_left  = pBot.sensor_dist[3];
+   pBot.sensor_right = pBot.sensor_dist[BOT_SENSOR_RAYS - 3];
+
+   // boxed in? nothing open anywhere around us
+   pBot.sensor_trapped = (blocked_sides >= BOT_SENSOR_RAYS - 2);
+}
+
+static void BotApplyAntiClump(bot_t &pBot)
+{
+   edict_t *pEdict = pBot.pEdict;
+   if (!pEdict || FNullEnt(pEdict))
+      return;
+
+   Vector my = pEdict->v.origin;
+   for (int i = 1; i <= gpGlobals->maxClients; i++)
+   {
+      edict_t *other = INDEXENT(i);
+      if (!other || FNullEnt(other) || other == pEdict || other->free)
+         continue;
+      if (!IsAlive(other))
+         continue;
+
+      Vector d = my - other->v.origin;
+      d.z = 0;
+      float dist2 = d.x*d.x + d.y*d.y;
+      if (dist2 < 0.001f || dist2 > 40.0f * 40.0f)
+         continue;
+
+      // If very close, bias strafe away to avoid getting stuck in a pile (helps with semiclip)
+      Vector right = UTIL_AnglesToRight(pEdict->v.v_angle);
+      float side = DotProduct(d.Normalize(), right);
+      if (fabs(side) < 0.15f)
+         side = (RANDOM_LONG2(0,1) ? 1.0f : -1.0f);
+      pBot.f_strafe_direction = (side >= 0.0f) ? 1.0f : -1.0f;
+      pBot.f_strafe_time = gpGlobals->time + 0.2f;
+      if (pBot.f_move_speed < 120.0f)
+         pBot.f_move_speed = 120.0f;
+      return;
+   }
+}
+
 static void BotThinkFinalizeMovement(bot_t &pBot)
 {
    edict_t *pEdict = pBot.pEdict;
    float f_strafe_speed;
+
+   // reduce piling up on other bots/players
+   BotApplyAntiClump(pBot);
 
    // save the previous speed (for checking if stuck)
    pBot.f_prev_speed = pBot.f_move_speed;
@@ -3131,6 +4189,9 @@ void BotThink( bot_t &pBot )
 
    BotThinkUpdatePhysicsState(pBot);
 
+   // refresh the local obstacle picture (shared by all movement decisions)
+   BotUpdateSensors(pBot);
+
    // does bot need to say a message and time to say a message?
    if ((pBot.b_bot_say) && (pBot.f_bot_say < gpGlobals->time))
    {
@@ -3161,6 +4222,11 @@ void BotThink( bot_t &pBot )
          BotSpawnInit(pBot);
 
          pBot.need_to_initialize = FALSE;
+
+         // A respawn means the round restarted - the engine's SVC_INTERMISSION flag
+         // is never cleared by the engine, so clear it here or bots stay frozen forever.
+         if (g_in_intermission)
+            g_in_intermission = FALSE;
 
          // whine if killed
          BotChatWhine(pBot);
@@ -3250,6 +4316,10 @@ void BotThink( bot_t &pBot )
    qboolean DidShootAtEnemy = BotThinkHandleEnemy(pBot);
 
    BotThinkHandleNavigation(pBot, DidShootAtEnemy, moved_distance);
+
+   // Runtime self-repair and breadcrumb trail learning on successful objective paths.
+   BotAutoWaypointRepairIfStuck(pBot, moved_distance);
+   BotAutoWaypointBreadcrumbTrail(pBot, moved_distance);
 
    BotThinkAdjustSpeedForWaypoint(pBot);
 

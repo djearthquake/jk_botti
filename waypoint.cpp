@@ -278,15 +278,27 @@ static void WaypointDeletePath(short int del_index)
 }
 
 
-// find a path from the current waypoint. (pPath MUST be NULL on the
+// find a path from the current waypoint. (path_index MUST be -1 on the
 // initial call. subsequent calls will return other paths if they exist.)
 int WaypointFindPath(int &path_index, int waypoint_index)
 {
+   if (waypoint_index < 0 || waypoint_index >= MAX_WAYPOINTS)
+   {
+      path_index = 0;
+      return -1;
+   }
+
    PATH &p = paths[waypoint_index];
+   if (path_index < -1)
+      path_index = -1;
 
    while(++path_index < p.last_idx_used)
-      if(p.index[path_index] != -1)
-         return(p.index[path_index]);
+   {
+      if (path_index < 0 || path_index >= MAX_PATH_INDEX)
+         break;
+      if (p.index[path_index] != -1)
+         return p.index[path_index];
+   }
 
    return -1;
 }
@@ -355,8 +367,11 @@ static int WaypointFindFreeSlot(int exclude_index = -1)
 static qboolean CollectMapSpawnItemsCheckGround(edict_t *pSpawn, const Vector &EntOrigin, Vector &SpawnOrigin, int &flags)
 {
    TraceResult tr;
+   // Ignore the object itself: its own model would otherwise make the trace
+   // start solid (the CTF base model sits right on the spawn origin) and the
+   // object would never get a waypoint.
    UTIL_TraceHull( EntOrigin + Vector(0, 0, 36 / 2), EntOrigin - Vector( 0, 0, 10240 ),
-      ignore_monsters, head_hull, pSpawn->v.pContainingEntity, &tr );
+      ignore_monsters, head_hull, pSpawn, &tr );
 
    //stuck in world?
    if(tr.fStartSolid || tr.fAllSolid)
@@ -370,7 +385,7 @@ static qboolean CollectMapSpawnItemsCheckGround(edict_t *pSpawn, const Vector &E
    // Check if there is enough space to stand
    TraceResult tr2;
    UTIL_TraceHull( SpawnOrigin, SpawnOrigin + Vector(0, 0, 1),
-      ignore_monsters, human_hull, pSpawn->v.pContainingEntity, &tr2 );
+      ignore_monsters, human_hull, pSpawn, &tr2 );
 
    if(tr2.fStartSolid || tr2.flFraction < 1.0f)
    {
@@ -392,6 +407,12 @@ static int CollectMapSpawnItemsFindDuplicate(const Vector &SpawnOrigin, int flag
    for(int i = 0; i < num_spawnpoints; i++)
    {
       if((flags & W_FL_CROUCH) != (spawnpoints[i].flags & W_FL_CROUCH))
+         continue;
+
+      // A flag and its base stand on the very same spot - they must not be
+      // merged, otherwise the waypoint would carry both team numbers.
+      const int flag_bits = W_FL_FLAG | W_FL_FLAG_GOAL;
+      if((flags & flag_bits) != (spawnpoints[i].flags & flag_bits))
          continue;
 
       if((spawnpoints[i].origin - SpawnOrigin).Length() < 50.0)
@@ -429,6 +450,47 @@ void CollectMapSpawnItems(edict_t *pSpawn)
       flags |= W_FL_WEAPON;
    else if (strcmp("item_longjump", classname) == 0)
       flags |= W_FL_LONGJUMP;
+   else if (strcmp("item_ctfflag", classname) == 0)
+   {
+      flags |= W_FL_FLAG;
+      // Both flags use the same model, so the team has to come from the
+      // resolver (it uses the base the flag stands on).
+      itemflag = BotCTFGetFlagTeamNum(pSpawn);
+      if (itemflag != 1 && itemflag != 2)
+         itemflag = (STRING(pSpawn->v.model) && strstr(STRING(pSpawn->v.model), "mil_")) ? 2 : 1;
+   }
+   else if (strcmp("item_ctfbase", classname) == 0)
+   {
+      flags |= W_FL_FLAG_GOAL;
+
+      // The flag sits on its base, so the nearest flag tells us which team
+      // this base belongs to. Using the model name is not reliable (it can be
+      // the same for both teams, which would swap the base waypoints).
+      edict_t *pFlag = NULL;
+      edict_t *pNearest = NULL;
+      float best = 1.0e30f;
+
+      while ((pFlag = UTIL_FindEntityByClassname(pFlag, "item_ctfflag")) != NULL)
+      {
+         float d = (pFlag->v.origin - pSpawn->v.origin).Length();
+         if (d < best)
+         {
+            best = d;
+            pNearest = pFlag;
+         }
+      }
+
+      if (pNearest && best < 400.0f)
+         itemflag = BotCTFGetFlagTeamNum(pNearest);
+      else
+      {
+         const char *mdl = STRING(pSpawn->v.model);
+         itemflag = (mdl && strstr(mdl, "mil_")) ? 2 : 1;
+      }
+
+      if (itemflag != 1 && itemflag != 2)
+         itemflag = 1;
+   }
    else
    {
       // check for func_recharge and func_healthcharger
@@ -465,7 +527,12 @@ void CollectMapSpawnItems(edict_t *pSpawn)
    }
 
    if(!CollectMapSpawnItemsCheckGround(pSpawn, EntOrigin, SpawnOrigin, flags))
+   {
+      if (flags & W_FL_FLAG_GOAL)
+         UTIL_ConsolePrintf("jk_botti: base ground check failed for %s at %.0f,%.0f,%.0f\n",
+            classname, EntOrigin.x, EntOrigin.y, EntOrigin.z);
       return;
+   }
 
    int dup = CollectMapSpawnItemsFindDuplicate(SpawnOrigin, flags);
    if(dup >= 0)
@@ -500,6 +567,9 @@ void WaypointAddSpawnObjects(void)
    if (!g_auto_waypoint || num_spawnpoints == 0)
       return;
 
+   // Map objects are added when present (plugins/admins can change or remove
+   // items per map load). The generator aims for a minimal graph overall.
+
    for(i = 0; i < num_spawnpoints; i++)
    {
       done = FALSE;
@@ -510,7 +580,15 @@ void WaypointAddSpawnObjects(void)
          {
             if((waypoints[j].origin - spawnpoints[i].origin).Length() < 50.0)
             {
-               // just add flags and return
+               // A flag and its base stand on the very same spot. They must
+               // not be merged into one waypoint, otherwise the waypoint would
+               // carry the team numbers of both teams.
+               const int flag_bits = W_FL_FLAG | W_FL_FLAG_GOAL;
+               if (((waypoints[j].flags & flag_bits) != (spawnpoints[i].flags & flag_bits)) &&
+                   ((waypoints[j].flags & flag_bits) || (spawnpoints[i].flags & flag_bits)))
+                  continue;   // different kind of object - use a new waypoint
+
+               // Merge flags into an existing nearby waypoint.
                if(waypoints[j].flags != spawnpoints[i].flags)
                   flags_updated++;
                if(waypoints[j].itemflags != spawnpoints[i].itemflags)
@@ -1117,14 +1195,1223 @@ edict_t *WaypointFindItem( int wpt_index )
 }
 
 
-static void WaypointAdd(edict_t *pEntity)
+static int WaypointAdd(edict_t *pEntity);
+
+
+//
+// ---------------------------------------------------------------------------
+// Grid based waypoint generator
+//
+// The classic jk_botti waypointing is "chicken head": waypoints are created
+// where bots happen to walk, which gives an uneven, bloated set and makes the
+// O(N^2) path matrix slow (and the map load stutter).
+//
+// This generator instead samples the map on a regular grid, finds the floors
+// with engine traces (so walkability is exact) and drops one waypoint per
+// walkable spot. Work is spread over several frames so the host never stalls.
+// ---------------------------------------------------------------------------
+
+// grid spacing (x/y) - tunable via jk_botti_wp_cell cvar
+// Minimal stock generation: coarse grid, fewest practical waypoints.
+float WPG_CELL_SIZE = 400.0f;
+#define WPG_MARGIN      400.0f   // extra area around known points
+#define WPG_MAX_DROP    256.0f   // max distance we accept as "floor below"
+#define WPG_MIN_LEVEL   80.0f    // minimum vertical gap between two floors
+#define WPG_PER_FRAME   8        // grid cells processed per frame
+#define WPG_MIN_WAYPOINTS_DEFAULT 8      // never prune below this many waypoints (scaled by map size)
+
+#define WPG_MAX_CAND 1024
+// Waypoints we are willing to spend on a map. The path matrix is O(n^2) and
+// its calculation is O(n^3), so the count has to stay well below MAX_WAYPOINTS.
+#define WPG_CAND_BUDGET_DEFAULT 256
+
+static int g_wpg_cand_budget = WPG_CAND_BUDGET_DEFAULT;
+static int g_wpg_min_waypoints = WPG_MIN_WAYPOINTS_DEFAULT;
+
+static qboolean g_wpg_active = FALSE;
+static Vector  g_wpg_cand[WPG_MAX_CAND];
+static int     g_wpg_cand_count = 0;
+static unsigned char g_wpg_adj[WPG_MAX_CAND][WPG_MAX_CAND / 8];
+static unsigned char g_wpg_visit[WPG_MAX_CAND];
+static int     g_wpg_adj_pair = 0;
+static qboolean g_wpg_cand_used[WPG_MAX_CAND];
+// waypoints that existed before generation (map objects: flags, bases, spawns, items).
+// They carry special flags, so we keep them and replace everything else.
+#define WPG_MAX_KEEP 128
+static Vector g_wpg_keep[WPG_MAX_KEEP];
+static int    g_wpg_keep_flags[WPG_MAX_KEEP];
+static int    g_wpg_keep_itemflags[WPG_MAX_KEEP];
+static int    g_wpg_keep_count = 0;
+static int     g_wpg_phase = 0;   // 0 = sampling, 1 = adjacency, 2 = pruning, 3 = done, 4 = bridging
+static int     g_wpg_prune_cur = 0;
+static qboolean g_wpg_saved_autowp = FALSE;
+static int      g_wpg_cx = 0;
+static int      g_wpg_cy = 0;
+static int      g_wpg_pass = 0;   // 0 = coarse sampling, 1 = fine sampling
+static int      g_wpg_width = 0;
+static int      g_wpg_height = 0;
+static Vector  g_wpg_min;
+static Vector  g_wpg_max;
+static int      g_wpg_added = 0;
+static int      g_wpg_probes = 0;
+
+// add a waypoint at an arbitrary origin (no entity needed)
+int WaypointAddAtOrigin(const Vector &origin, int flags, int itemflags)
+{
+   int index = WaypointFindFreeSlot();
+   if (index < 0)
+      return -1;
+
+   g_waypoint_updated = TRUE;
+
+   waypoints[index].flags = flags;
+   waypoints[index].itemflags = itemflags;
+   waypoints[index].origin = origin;
+
+   // crouch check: can a player stand up here?
+   {
+      TraceResult tr;
+      Vector v_src = origin;
+      Vector v_dest = origin + Vector(0, 0, 36 + 1);
+      UTIL_TraceDuck(v_src, v_dest, ignore_monsters, NULL, &tr);
+      if (tr.fAllSolid || tr.fStartSolid || tr.flFraction < 1.0f)
+      {
+         waypoints[index].flags |= W_FL_CROUCH;
+         waypoints[index].origin.z += 17;
+      }
+      else
+         waypoints[index].origin.z += 18;
+   }
+
+   wp_display_time[index] = gpGlobals->time;
+
+   if (index == num_waypoints)
+      num_waypoints++;
+
+   WaypointMakePathsWith(index);
+
+   return index;
+}
+
+// does a waypoint file exist for the current map?
+qboolean WaypointFileExists(void)
+{
+   char mapname[64] = {0};
+   safevoid_snprintf(mapname, sizeof(mapname), "%s.wpt", STRING(gpGlobals->mapname));
+   char filename[256] = {0};
+   UTIL_BuildFileName_N(filename, sizeof(filename), "addons/jk_botti/waypoints", mapname);
+
+   FILE *fp = fopen(filename, "rb");
+   if (!fp)
+      return FALSE;
+   fclose(fp);
+   return TRUE;
+}
+
+void WaypointClear(void)
+{
+   for (int i = 0; i < MAX_WAYPOINTS; i++)
+   {
+      waypoints[i].flags = W_FL_DELETED;
+      waypoints[i].origin = Vector(0, 0, 0);
+      waypoints[i].itemflags = 0;
+   }
+   num_waypoints = 0;
+   num_spawnpoints = 0;
+   g_waypoint_updated = TRUE;
+   UTIL_ConsolePrintf("jk_botti: waypoints cleared\n");
+}
+
+void WaypointSetCellSize(float size)
+{
+   if (size >= 64.0f && size <= 400.0f)
+      WPG_CELL_SIZE = size;
+}
+
+// compute map bounds from the points we already know about
+// Expand the map bounds using the positions of the map entities. Without this
+// a map that has no waypoint file yet would only get the tiny area around the
+// few known objects (flags/bases) sampled - the bots would then have no route
+// out of the spawn area.
+static void WPG_ExpandBoundsWithEntities(Vector &mn, Vector &mx)
+{
+   edict_t *pent = NULL;
+   const float huge_radius = 1.0e9f;
+
+   while ((pent = UTIL_FindEntityInSphere(pent, Vector(0, 0, 0), huge_radius)) != NULL)
+   {
+      const char *classname = STRING(pent->v.classname);
+
+      if (classname == NULL || classname[0] == 0)
+         continue;
+      if (strcmp(classname, "worldspawn") == 0)
+         continue;
+
+      // skip skybox / lightning entities - they are not placed in the
+      // playable area and would blow the bounds up
+      if (strcmp(classname, "light") == 0 || strcmp(classname, "lightning") == 0 ||
+          strcmp(classname, "trigger_always") == 0)
+         continue;
+
+      Vector org = pent->v.origin;
+
+      if (pent->v.model && STRING(pent->v.model)[0] != 0)
+      {
+         // studio/bsp models have their real origin in the entity
+         org = VecBModelOrigin(pent);
+      }
+
+      // ignore huge trigger volumes - only their position is of interest
+      Vector size = pent->v.maxs - pent->v.mins;
+      if (size.Length() > 2048.0f)
+         size = Vector(0, 0, 0);
+
+      Vector emn = org - size;
+      Vector emx = org + size;
+
+      if (emn.x < mn.x) mn.x = emn.x;
+      if (emn.y < mn.y) mn.y = emn.y;
+      if (emn.z < mn.z) mn.z = emn.z;
+      if (emx.x > mx.x) mx.x = emx.x;
+      if (emx.y > mx.y) mx.y = emx.y;
+      if (emx.z > mx.z) mx.z = emx.z;
+   }
+}
+
+// Find the waypoint that belongs to a CTF flag or base entity. Both flags use
+// the same model and a flag stands on the very same spot as its base, so the
+// team cannot be told apart by the waypoint flags - matching the waypoint to
+// the entity position is the only reliable way.
+int WaypointFindGoalWaypointForEntity(edict_t *pEntity, int flags, float max_dist)
+{
+   if (!pEntity)
+      return -1;
+
+   int best_index = -1;
+   float best_dist = max_dist;
+
+   for (int i = 0; i < num_waypoints; i++)
+   {
+      if (waypoints[i].flags & (W_FL_DELETED | W_FL_AIMING))
+         continue;
+
+      if (flags && !(waypoints[i].flags & flags))
+         continue;
+
+      float dist = (waypoints[i].origin - pEntity->v.origin).Length();
+
+      if (dist < best_dist)
+      {
+         best_dist = dist;
+         best_index = i;
+      }
+   }
+
+   return best_index;
+}
+
+//
+static float WPG_GetMapSizeMB(void)
+{
+   const char *mapname = STRING(gpGlobals->mapname);
+   if (!mapname || !mapname[0])
+      return 0.0f;
+
+   char paths[4][256];
+   safevoid_snprintf(paths[0], sizeof(paths[0]), "gearbox/maps/%s.bsp", mapname);
+   safevoid_snprintf(paths[1], sizeof(paths[1]), "maps/%s.bsp", mapname);
+   safevoid_snprintf(paths[2], sizeof(paths[2]), "valve/maps/%s.bsp", mapname);
+   safevoid_snprintf(paths[3], sizeof(paths[3]), "gearbox_downloads/maps/%s.bsp", mapname);
+
+   for (int i = 0; i < 4; i++)
+   {
+      struct stat st;
+      if (stat(paths[i], &st) == 0 && st.st_size > 0)
+         return (float)st.st_size / (1024.0f * 1024.0f);
+   }
+   return 0.0f;
+}
+
+qboolean WaypointGenerateStart(void)
+{
+   Vector mn(1e9f, 1e9f, 1e9f);
+   Vector mx(-1e9f, -1e9f, -1e9f);
+   qboolean any = FALSE;
+
+   for (int i = 0; i < num_waypoints; i++)
+   {
+      if (waypoints[i].flags & W_FL_DELETED) continue;
+      const Vector &o = waypoints[i].origin;
+      if (o.x < mn.x) mn.x = o.x;
+      if (o.y < mn.y) mn.y = o.y;
+      if (o.z < mn.z) mn.z = o.z;
+      if (o.x > mx.x) mx.x = o.x;
+      if (o.y > mx.y) mx.y = o.y;
+      if (o.z > mx.z) mx.z = o.z;
+      any = TRUE;
+   }
+
+   for (int i = 0; i < num_spawnpoints; i++)
+   {
+      const Vector &o = spawnpoints[i].origin;
+      if (o.x < mn.x) mn.x = o.x;
+      if (o.y < mn.y) mn.y = o.y;
+      if (o.z < mn.z) mn.z = o.z;
+      if (o.x > mx.x) mx.x = o.x;
+      if (o.y > mx.y) mx.y = o.y;
+      if (o.z > mx.z) mx.z = o.z;
+      any = TRUE;
+   }
+
+   if (!any)
+   {
+      // no waypoints and no known objects yet - try the map entities alone
+      WPG_ExpandBoundsWithEntities(mn, mx);
+
+      if (mx.x <= mn.x || mx.y <= mn.y || mx.z <= mn.z)
+         return FALSE;
+   }
+   else
+   {
+      // Make sure the whole playable area is covered, not just the area around
+      // the few objects we know about.
+      WPG_ExpandBoundsWithEntities(mn, mx);
+   }
+
+   mn -= Vector(WPG_MARGIN, WPG_MARGIN, WPG_MARGIN);
+   mx += Vector(WPG_MARGIN, WPG_MARGIN, WPG_MARGIN);
+
+   // Scale waypoint targets by map size (.bsp MB): larger maps get more candidates
+   // and a higher minimum waypoint count, while staying within fixed array limits.
+   float map_mb = WPG_GetMapSizeMB();
+   g_wpg_cand_budget = WPG_CAND_BUDGET_DEFAULT;
+   g_wpg_min_waypoints = WPG_MIN_WAYPOINTS_DEFAULT;
+
+   // Start from configured/default cell size, but allow larger maps to use finer
+   // sampling (down to a floor) so they don't end up under-waypointed.
+   float base_cell = WPG_CELL_SIZE;
+   if (map_mb > 0.0f)
+   {
+      // Heuristic: loosen waypointing more on medium/large maps.
+      // ~1MB => ~1.0, 2MB => ~1.6, 4MB => ~2.4, 8MB+ => ~3.2
+      float scale = (float)sqrt((double)map_mb * 1.3);
+      if (scale < 0.85f) scale = 0.85f;
+      if (scale > 3.2f)  scale = 3.2f;
+
+      g_wpg_cand_budget = (int)(WPG_CAND_BUDGET_DEFAULT * scale);
+      if (g_is_ctf_map) g_wpg_cand_budget = (int)(g_wpg_cand_budget * 1.25f);
+      if (g_wpg_cand_budget < 96) g_wpg_cand_budget = 96;
+      if (g_wpg_cand_budget > WPG_MAX_CAND) g_wpg_cand_budget = WPG_MAX_CAND;
+
+      g_wpg_min_waypoints = (int)(WPG_MIN_WAYPOINTS_DEFAULT * scale);
+      if (g_is_ctf_map) g_wpg_min_waypoints = (int)(g_wpg_min_waypoints * 1.25f);
+      if (g_wpg_min_waypoints < 8) g_wpg_min_waypoints = 8;
+      if (g_wpg_min_waypoints > 160) g_wpg_min_waypoints = 160;
+
+      // Larger maps: allow finer grid than the default coarse setting.
+      // Small maps keep tighter/coarser behavior.
+      float target_cell = base_cell;
+      if (map_mb >= 8.0f) target_cell = base_cell * 0.55f;
+      else if (map_mb >= 4.0f) target_cell = base_cell * 0.65f;
+      else if (map_mb >= 2.0f) target_cell = base_cell * 0.75f;
+      else if (map_mb >= 1.0f) target_cell = base_cell * 0.90f;
+
+      if (g_is_ctf_map)
+         target_cell *= 0.90f;
+
+      if (target_cell < 220.0f) target_cell = 220.0f;
+      base_cell = target_cell;
+   }
+
+   UTIL_ConsolePrintf("jk_botti: map size %.2f MB -> cand budget %d, min waypoints %d, base cell %.0f\n",
+      map_mb, g_wpg_cand_budget, g_wpg_min_waypoints, base_cell);
+
+   float cell = base_cell;
+
+   for (int tries = 0; tries < 10; tries++)
+   {
+      int w = (int)((mx.x - mn.x) / cell) + 1;
+      int h = (int)((mx.y - mn.y) / cell) + 1;
+
+      if ((double)w * h * 0.45 <= (double)g_wpg_cand_budget)
+         break;
+
+      cell *= 1.20f;
+   }
+
+   if (cell < 220.0f)
+      cell = 220.0f;
+   if (cell > 650.0f)
+      cell = 650.0f;
+
+   WPG_CELL_SIZE = cell;
+
+   g_wpg_min = mn;
+   g_wpg_max = mx;
+   g_wpg_width  = (int)((mx.x - mn.x) / WPG_CELL_SIZE) + 1;
+   g_wpg_height = (int)((mx.y - mn.y) / WPG_CELL_SIZE) + 1;
+
+   if (g_wpg_width <= 0 || g_wpg_height <= 0)
+      return FALSE;
+
+   // Suspend autowaypointing while we generate, otherwise it fills the array
+   // with chicken-head waypoints and fights the generator for space.
+   g_wpg_saved_autowp = g_auto_waypoint;
+   g_auto_waypoint = FALSE;
+
+   // Snapshot the waypoints we already have (map objects carry flag/item flags),
+   // then clear the array - the generated set replaces the chicken-head ones.
+   // Keep only waypoints that carry meaningful flags (flag/base/item/ladder/door/...).
+   // Plain "chicken head" autowaypoint waypoints are dropped - they are what makes
+   // a waypoint set bloated.
+   // Only functionally required waypoints are kept. Item markers (health/armor/
+   // ammo/weapon) and plain spawn points are dropped - bots find items by
+   // proximity anyway, and keeping them is what bloats the set.
+   const int interesting_flags = W_FL_FLAG | W_FL_FLAG_GOAL | W_FL_LADDER | W_FL_DOOR |
+                                W_FL_LIFT_START | W_FL_LIFT_END;
+
+   g_wpg_keep_count = 0;
+   for (int i = 0; i < num_waypoints && g_wpg_keep_count < WPG_MAX_KEEP; i++)
+   {
+      if (waypoints[i].flags & W_FL_DELETED) continue;
+      if (!(waypoints[i].flags & interesting_flags))
+         continue;   // plain waypoint - drop it
+      g_wpg_keep[g_wpg_keep_count] = waypoints[i].origin;
+      g_wpg_keep_flags[g_wpg_keep_count] = waypoints[i].flags;
+      g_wpg_keep_itemflags[g_wpg_keep_count] = waypoints[i].itemflags;
+      g_wpg_keep_count++;
+   }
+
+   // The CTF flag and base positions come from the map objects (spawnpoints),
+   // not from the waypoint file. On a map that has no waypoint file at all
+   // there is nothing above to keep, so the objective would end up without any
+   // waypoint - and the bots would have no route to the flag. Add them here so
+   // every CTF map gets a waypoint right at the flag and at the base.
+   for (int i = 0; i < num_spawnpoints && g_wpg_keep_count < WPG_MAX_KEEP; i++)
+   {
+      int sflags = spawnpoints[i].flags;
+
+      if (!(sflags & (W_FL_FLAG | W_FL_FLAG_GOAL | W_FL_LADDER | W_FL_DOOR |
+                      W_FL_LIFT_START | W_FL_LIFT_END)))
+         continue;
+
+      // spawnpoint origins are already lifted off the floor, undo that so the
+      // waypoint ends up at the same height as the generated ones
+      g_wpg_keep[g_wpg_keep_count] = spawnpoints[i].origin - Vector(0, 0, 18);
+      g_wpg_keep_flags[g_wpg_keep_count] = sflags & ~W_FL_SPAWNADD;
+      g_wpg_keep_itemflags[g_wpg_keep_count] = spawnpoints[i].itemflags;
+      g_wpg_keep_count++;
+   }
+
+   // Auto-detect func_ladder entities and seed minimal ladder waypoint chains.
+   // This gives the generator a clean baseline for ladder traversal instead of
+   // relying on messy/absent ladder waypoints. Runtime learning/breadcrumbs can
+   // refine approach/exit links on complex maps.
+   {
+      edict_t *pent = NULL;
+      while ((pent = UTIL_FindEntityByClassname(pent, "func_ladder")) != NULL && g_wpg_keep_count < WPG_MAX_KEEP)
+      {
+         // Use absolute bounds when available; fall back to model origin + mins/maxs
+         Vector absmin = pent->v.absmin;
+         Vector absmax = pent->v.absmax;
+         if ((absmax - absmin).Length() < 1.0f)
+         {
+            Vector org = VecBModelOrigin(pent);
+            absmin = org + pent->v.mins;
+            absmax = org + pent->v.maxs;
+         }
+
+         float height = absmax.z - absmin.z;
+         if (height < 32.0f)
+            continue;
+
+         float cx = (absmin.x + absmax.x) * 0.5f;
+         float cy = (absmin.y + absmax.y) * 0.5f;
+
+         // Determine ladder direction (from bottom to top) so we can offset waypoints
+         // perpendicular to the climb face. This keeps waypoints off the ladder wall
+         // and ensures the backside gets a "squat point" that's not a climb route.
+         Vector ladder_dir(absmax.x - absmin.x, absmax.y - absmin.y, 0.0f);
+         float ladder_len = ladder_dir.Length();
+         if (ladder_len > 0.0f)
+         {
+            ladder_dir /= ladder_len;  // normalize
+         }
+         else
+         {
+            // Fallback: use absolute bounds difference as direction
+            ladder_dir = Vector(absmax.x - absmin.x, absmax.y - absmin.y, 0.0f);
+            float fl = sqrt(ladder_dir.x * ladder_dir.x + ladder_dir.y * ladder_dir.y);
+            if (fl > 0.0f) ladder_dir /= fl;
+         }
+
+         // Offset vector: 90 degrees rotated from ladder direction, outward from center
+         Vector offset(-ladder_dir.y, ladder_dir.x, 0.0f);
+
+         // How far offset: proportional to ladder height, capped so it doesn't overshoot
+         float offset_dist = (height * 0.25f < 64.0f) ? height * 0.25f : 64.0f;
+
+         // Place minimal ladder points: bottom + top on the climbable side.
+         // For tall ladders, also add a single "squat point" on the backside
+         // (marked W_FL_LADDER but without upward climb links, so bots rest there
+         // but don't try to climb from the back).
+         int steps = 2; // bottom + top
+         if (height > 180.0f) steps = 3; // add squat point for tall ladders
+
+         for (int s = 0; s < steps && g_wpg_keep_count < WPG_MAX_KEEP; s++)
+         {
+            float t = (steps == 1) ? 0.5f : ((float)s / (float)(steps - 1));
+            float z = absmin.z + 24.0f + t * (height - 48.0f);
+            if (z < absmin.z + 16.0f) z = absmin.z + 16.0f;
+            if (z > absmax.z - 16.0f) z = absmax.z - 16.0f;
+
+            // Climbable-side waypoint: center + offset toward climbable face
+            Vector climb_lv(cx + offset.x * offset_dist, cy + offset.y * offset_dist, z);
+
+            // Backside squat point: for tall ladders (steps == 3), place on the
+            // opposite side. This gives bots a "not a climb point" position on the
+            // backside instead of having them try to climb from the wrong face.
+            Vector squat_lv;
+            qboolean is_squat = FALSE;
+            if (steps == 3 && s == 1)
+            {
+               // Middle position gets the backside squat point
+               squat_lv = Vector(cx - offset.x * offset_dist, cy - offset.y * offset_dist, z);
+               is_squat = TRUE;
+            }
+
+            // Skip duplicates
+            qboolean dup = FALSE;
+            for (int k = 0; k < g_wpg_keep_count; k++)
+            {
+               if ((g_wpg_keep_flags[k] & W_FL_LADDER) &&
+                   (g_wpg_keep[k] - (is_squat ? squat_lv : climb_lv)).Length() < 48.0f)
+               {
+                  dup = TRUE;
+                  break;
+               }
+            }
+            if (dup)
+               continue;
+
+            if (is_squat)
+            {
+               // Backside squat point: ladder flag but mark it specially so nav code
+               // can distinguish "don't climb from here". We set a custom flag bit
+               // W_FL_LADDER_SQUAT (if defined) or just keep it as LADDER and rely
+               // on the nav code to not treat it as a climb entry. For now we just
+               // keep it as plain LADDER and the existing "bad ladder avoidance" logic
+               // will treat it appropriately as a non-climb position.
+               g_wpg_keep[g_wpg_keep_count] = squat_lv;
+               g_wpg_keep_flags[g_wpg_keep_count] = W_FL_LADDER;
+               // Reserve a bit to mark it as a squat/non-climb position if needed later
+               g_wpg_keep_itemflags[g_wpg_keep_count] = 0;
+            }
+            else
+            {
+               g_wpg_keep[g_wpg_keep_count] = climb_lv;
+               g_wpg_keep_flags[g_wpg_keep_count] = W_FL_LADDER;
+               g_wpg_keep_itemflags[g_wpg_keep_count] = 0;
+            }
+            g_wpg_keep_count++;
+         }
+      }
+   }
+
+   for (int i = 0; i < MAX_WAYPOINTS; i++)
+   {
+      waypoints[i].flags = W_FL_DELETED;
+      waypoints[i].origin = Vector(0, 0, 0);
+      waypoints[i].itemflags = 0;
+   }
+   num_waypoints = 0;
+   g_waypoint_updated = TRUE;
+
+   g_wpg_cx = 0;
+   g_wpg_cy = 0;
+   g_wpg_pass = 0;
+   g_wpg_added = 0;
+   g_wpg_probes = 0;
+   g_wpg_cand_count = 0;
+   g_wpg_phase = 0;
+   g_wpg_prune_cur = 0;
+   g_wpg_active = TRUE;
+
+   UTIL_ConsolePrintf("jk_botti: waypoint generation started (grid %dx%d, cell %.0f)\n",
+      g_wpg_width, g_wpg_height, WPG_CELL_SIZE);
+   return TRUE;
+}
+
+qboolean WaypointGenerateActive(void)
+{
+   return g_wpg_active;
+}
+
+int WaypointGenerateAdded(void)
+{
+   return g_wpg_added;
+}
+
+// find the floor below a point; returns FALSE if there is none
+static qboolean WPG_FindFloor(const Vector &from, Vector &floor_out)
+{
+   TraceResult tr;
+   Vector dst = from - Vector(0, 0, WPG_MAX_DROP);
+   UTIL_TraceMove(from, dst, dont_ignore_monsters, NULL, &tr);
+
+   if (tr.flFraction >= 1.0f)
+      return FALSE;         // nothing hit
+   if (tr.fAllSolid || tr.fStartSolid)
+      return FALSE;
+   // only accept near-horizontal surfaces as floors
+   if (tr.vecPlaneNormal.z < 0.7f)
+      return FALSE;
+
+   floor_out = tr.vecEndPos;
+   return TRUE;
+}
+
+
+// ---- adjacency bitset helpers (used by the pruning pass) ----
+// is there a kept waypoint (flag/base/ladder) right next to this spot?
+static qboolean WPG_NearKeptWaypoint(const Vector &v)
+{
+   for (int i = 0; i < g_wpg_keep_count; i++)
+   {
+      if ((g_wpg_keep[i] - v).Length() < 100.0f)
+         return TRUE;
+   }
+
+   return FALSE;
+}
+
+// Find a floor point between two positions - used to bridge a gap in the
+// waypoint graph (a corridor that the grid sampling missed).
+static qboolean WPG_CanReach(const Vector &a, const Vector &b);
+static void WPG_AdjSet(int a, int b);
+
+static qboolean WPG_FindBridge(const Vector &a, const Vector &b, Vector &out)
+{
+   Vector mid = (a + b) * 0.5f;
+
+   for (int i = 0; i < 6; i++)
+   {
+      Vector p = mid;
+
+      if (i == 1) p = (a * 0.65f) + (b * 0.35f);
+      else if (i == 2) p = (a * 0.35f) + (b * 0.65f);
+      else if (i == 3) p = mid + Vector(0, 0, 96);
+      else if (i == 4) p = mid - Vector(0, 0, 96);
+      else if (i == 5) p = mid + Vector(0, 0, 192);
+
+      for (int h = 0; h < 2; h++)
+      {
+         Vector start = p + Vector(0, 0, h ? 320.0f : 160.0f);
+         Vector floor;
+
+         if (WPG_FindFloor(start, floor))
+         {
+            // the point has to be between the two ends, otherwise it is
+            // just some floor somewhere else
+            Vector d1 = floor - a;
+            Vector d2 = floor - b;
+            if (d1.Length() < (b - a).Length() && d2.Length() < (b - a).Length())
+            {
+               out = floor;
+               return TRUE;
+            }
+         }
+      }
+   }
+
+   return FALSE;
+}
+
+// label the connected components of the candidate graph
+static void WPG_LabelComponents(int *comp, int &num_comps)
+{
+   int n = g_wpg_cand_count;
+
+   num_comps = 0;
+   int words = (n + 7) / 8;
+
+   static int stack[WPG_MAX_CAND];
+
+   for (int s = 0; s < n; s++)
+   {
+      if (comp[s] != -1)
+         continue;
+
+      memset(g_wpg_visit, 0, sizeof(g_wpg_visit));
+      int sp = 0;
+      stack[sp++] = s;
+      g_wpg_visit[s] = 1;
+      comp[s] = num_comps;
+
+      while (sp > 0)
+      {
+         int cur = stack[--sp];
+
+         for (int word = 0; word < words; word++)
+         {
+            unsigned int bits = g_wpg_adj[cur][word];
+
+            while (bits)
+            {
+               int bit = 0;
+               while (!(bits & (1u << bit)))
+                  bit++;
+
+               bits &= ~(1u << bit);
+
+               int i = word * 8 + bit;
+
+               if (i >= n)
+                  break;
+               if (g_wpg_visit[i])
+                  continue;
+
+               g_wpg_visit[i] = 1;
+               comp[i] = num_comps;
+               stack[sp++] = i;
+            }
+         }
+      }
+
+      num_comps++;
+   }
+}
+
+// Connect the islands: the sampled floors form separate pieces (a corridor
+// that the grid missed, a room that is only reachable through a turn, ...).
+// Without a bridge the bots cannot reach the flag on those maps - they walk
+// into the wall and circle around. This looks for pairs of candidates that
+// are in different pieces but close to each other and puts a waypoint in
+// between them.
+static int WPG_BridgeComponents(void)
+{
+   int n = g_wpg_cand_count;
+
+   if (n < 2)
+      return 0;
+
+   static int comp[WPG_MAX_CAND];
+   for (int i = 0; i < n; i++)
+      comp[i] = -1;
+
+   int num_comps = 0;
+   WPG_LabelComponents(comp, num_comps);
+
+   if (num_comps < 2)
+      return 0;
+
+   int added = 0;
+
+   for (int a = 0; a < n && added < 64; a++)
+   {
+      for (int b = a + 1; b < n && added < 64; b++)
+      {
+         if (comp[a] == comp[b])
+            continue;
+
+         float dist = (g_wpg_cand[a] - g_wpg_cand[b]).Length();
+
+         if (dist > 700.0f || dist < 60.0f)
+            continue;
+
+         Vector bridge;
+
+         if (!WPG_FindBridge(g_wpg_cand[a], g_wpg_cand[b], bridge))
+            continue;
+
+         // already have a waypoint there?
+         qboolean dup = FALSE;
+         for (int i = 0; i < g_wpg_cand_count; i++)
+         {
+            if ((g_wpg_cand[i] - bridge).Length() < 100.0f)
+            {
+               dup = TRUE;
+               break;
+            }
+         }
+         if (dup)
+            continue;
+
+         if (g_wpg_cand_count >= WPG_MAX_CAND)
+            return added;
+
+         int idx = g_wpg_cand_count++;
+         g_wpg_cand[idx] = bridge;
+         g_wpg_cand_used[idx] = TRUE;
+
+         // link it to everything it can reach
+         for (int i = 0; i < idx; i++)
+         {
+            if ((g_wpg_cand[idx] - g_wpg_cand[i]).Length() > REACHABLE_RANGE)
+               continue;
+            if (WPG_CanReach(g_wpg_cand[idx], g_wpg_cand[i]))
+            {
+               WPG_AdjSet(idx, i);
+               WPG_AdjSet(i, idx);
+            }
+         }
+
+         comp[idx] = comp[a];
+         added++;
+      }
+   }
+
+   return added;
+}
+
+static qboolean WPG_AdjTest(int a, int b)
+{
+   return (g_wpg_adj[a][b >> 3] & (1 << (b & 7))) ? TRUE : FALSE;
+}
+
+static void WPG_AdjSet(int a, int b)
+{
+   g_wpg_adj[a][b >> 3] |= (1 << (b & 7));
+}
+
+// can a player standing at 'a' walk to 'b'?
+// Trace at approximate standing height above floor points. Using too low an
+// offset (e.g. +4) can clip floor geometry and falsely reject reachable pairs.
+static qboolean WPG_CanReach(const Vector &a, const Vector &b)
+{
+   TraceResult tr;
+   // Original offset: single 4.0f trace upward from waypoint positions.
+   // This keeps reachability tight enough that bots can actually traverse
+   // the reported paths at full height, preventing "ghost connections"
+   // that short out gameplay when bots try to follow matrix paths they
+   // can't physically navigate.
+   Vector src = a + Vector(0, 0, 4.0f);
+   Vector dst = b + Vector(0, 0, 4.0f);
+   UTIL_TraceMove(src, dst, dont_ignore_monsters, NULL, &tr);
+   if (!tr.fAllSolid && !tr.fStartSolid && tr.flFraction >= 1.0f)
+      return TRUE;
+
+   // Allow small step/height differences: try tracing from each side's height.
+   {
+      Vector src = a + Vector(0, 0, 4.0f);
+      Vector dst = b + Vector(0, 0, 4.0f);
+      dst.z = src.z;
+      UTIL_TraceMove(src, dst, dont_ignore_monsters, NULL, &tr);
+      if (!tr.fAllSolid && !tr.fStartSolid && tr.flFraction >= 1.0f)
+         return TRUE;
+   }
+
+   return FALSE;
+}
+
+// iterate the direct neighbours of a node in the candidate graph
+static int WPG_FloodStep(int cur, int n, int *stack, int &sp, int *comp, int &compn)
+{
+   int words = (n + 7) / 8;
+   int found = 0;
+
+   for (int word = 0; word < words; word++)
+   {
+      unsigned int bits = g_wpg_adj[cur][word];
+
+      while (bits)
+      {
+         int bit = 0;
+         while (!(bits & (1u << bit)))
+            bit++;
+
+         bits &= ~(1u << bit);
+
+         int i = word * 8 + bit;
+
+         if (i >= n)
+            break;
+
+         if (!g_wpg_cand_used[i] || g_wpg_visit[i])
+            continue;
+
+         g_wpg_visit[i] = 1;
+         stack[sp++] = i;
+         found++;
+
+         if (comp)
+            comp[compn++] = i;
+      }
+   }
+
+   return found;
+}
+
+// Can this candidate be dropped without breaking ITS OWN connected component?
+// The sampled floors form separate islands (different levels, rooms that only
+// connect via ladders, ...) so a global "everything must be reachable" test
+// would never allow a removal. We only require the component of the node to stay
+// connected.
+static qboolean WPG_CanRemoveNode(int w)
+{
+   int n = g_wpg_cand_count;
+   if (n <= 0 || w < 0 || w >= n)
+      return TRUE;
+
+   static int stack[WPG_MAX_CAND];
+   static int comp[WPG_MAX_CAND];
+
+   // 1. collect the component of w
+   memset(g_wpg_visit, 0, sizeof(g_wpg_visit));
+   int sp = 0, compn = 0;
+   stack[sp++] = w;
+   g_wpg_visit[w] = 1;
+   comp[compn++] = w;
+   while (sp > 0)
+   {
+      int cur = stack[--sp];
+      WPG_FloodStep(cur, n, stack, sp, comp, compn);
+   }
+
+   if (compn <= 1)
+      return TRUE;   // isolated node, dropping it is fine
+
+   // 2. drop w and check the rest of the component is still connected
+   g_wpg_cand_used[w] = FALSE;
+   memset(g_wpg_visit, 0, sizeof(g_wpg_visit));
+   sp = 0;
+   int reached = 0;
+   stack[sp++] = comp[0];
+   g_wpg_visit[comp[0]] = 1;
+   while (sp > 0)
+   {
+      int cur = stack[--sp];
+      int dummy = 0;
+      reached += WPG_FloodStep(cur, n, stack, sp, NULL, dummy);
+   }
+   g_wpg_cand_used[w] = TRUE;   // caller decides whether to keep it removed
+
+   return (reached == compn - 1);
+}
+
+// BFS over the candidate graph: TRUE when every used candidate is reachable
+static qboolean WPG_AllConnected(void)
+{
+   int n = g_wpg_cand_count;
+   if (n <= 0)
+      return TRUE;
+
+   int root = -1;
+   for (int i = 0; i < n; i++)
+   {
+      if (g_wpg_cand_used[i]) { root = i; break; }
+   }
+   if (root == -1)
+      return TRUE;
+
+   memset(g_wpg_visit, 0, sizeof(g_wpg_visit));
+   int stack[WPG_MAX_CAND];
+   int sp = 0;
+   stack[sp++] = root;
+   g_wpg_visit[root] = 1;
+
+   while (sp > 0)
+   {
+      int cur = stack[--sp];
+      for (int i = 0; i < n; i++)
+      {
+         if (!g_wpg_cand_used[i] || g_wpg_visit[i])
+            continue;
+         if (WPG_AdjTest(cur, i))
+         {
+            g_wpg_visit[i] = 1;
+            stack[sp++] = i;
+         }
+      }
+   }
+
+   for (int i = 0; i < n; i++)
+   {
+      if (g_wpg_cand_used[i] && !g_wpg_visit[i])
+         return FALSE;
+   }
+   return TRUE;
+}
+
+// process a few grid cells per frame
+void WaypointGenerateThink(void)
+{
+   if (!g_wpg_active)
+      return;
+
+   // ---- phase 1: build the reachability graph between candidates ----
+   if (g_wpg_phase == 1)
+   {
+      // every candidate pair is looked at once - the trace only runs for the
+      // pairs that are close enough, so a big budget per frame is cheap
+      int examined = 0;
+
+      while (examined < 600)
+      {
+         if (g_wpg_adj_pair >= g_wpg_cand_count * g_wpg_cand_count)
+         {
+            g_wpg_phase = 4;   // bridge the islands before pruning
+            g_wpg_prune_cur = 0;
+            {
+               int edges = 0;
+               for (int a2 = 0; a2 < g_wpg_cand_count; a2++)
+                  for (int b2 = a2 + 1; b2 < g_wpg_cand_count; b2++)
+                     if (WPG_AdjTest(a2, b2)) edges++;
+               UTIL_ConsolePrintf("jk_botti: reachability graph done (%d edges over %d candidates), bridging gaps...\n",
+                  edges, g_wpg_cand_count);
+            }
+            break;
+         }
+         int a = g_wpg_adj_pair / g_wpg_cand_count;
+         int b = g_wpg_adj_pair % g_wpg_cand_count;
+         g_wpg_adj_pair++;
+         examined++;
+         if (a == b) continue;
+         if (a > b) continue;
+         if ((g_wpg_cand[a] - g_wpg_cand[b]).Length() > REACHABLE_RANGE)
+            continue;
+         if (WPG_CanReach(g_wpg_cand[a], g_wpg_cand[b]))
+         {
+            WPG_AdjSet(a, b);
+            WPG_AdjSet(b, a);
+         }
+      }
+      if (g_wpg_phase == 1)
+         return;
+   }
+
+   // ---- phase 4: bridge the islands that the sampling left apart ----
+   if (g_wpg_phase == 4)
+   {
+      int bridges = WPG_BridgeComponents();
+
+      UTIL_ConsolePrintf("jk_botti: added %d gap bridges (%d candidates), pruning to a minimal set...\n",
+         bridges, g_wpg_cand_count);
+
+      g_wpg_phase = 2;
+      return;
+   }
+
+   // ---- phase 2: prune, keeping the graph connected at all times ----
+   if (g_wpg_phase == 2)
+   {
+      int used_count = 0;
+      for (int i = 0; i < g_wpg_cand_count; i++)
+         if (g_wpg_cand_used[i]) used_count++;
+
+      // Remove nodes while the graph stays connected. A node is dropped when the
+      // remaining ones are still all reachable from each other - that keeps the
+      // routing intact while cutting the set down to the bare minimum.
+      int removed = 0;
+      int progress = 1;
+      while (progress && removed < 6 && used_count > g_wpg_min_waypoints)
+      {
+         progress = 0;
+         for (int i = 0; i < g_wpg_cand_count && removed < 6 && used_count > g_wpg_min_waypoints; i++)
+         {
+            if (!g_wpg_cand_used[i]) continue;
+
+            if (!WPG_CanRemoveNode(i))
+               continue;                    // needed for connectivity - keep it
+            g_wpg_cand_used[i] = FALSE;
+            removed++;
+            used_count--;
+            progress = 1;
+         }
+      }
+
+      // final: add map objects + survivors
+      for (int i = 0; i < g_wpg_keep_count; i++)
+      {
+         int idx = WaypointAddAtOrigin(g_wpg_keep[i], g_wpg_keep_flags[i], g_wpg_keep_itemflags[i]);
+         if (idx >= 0)
+            g_wpg_added++;
+      }
+
+      int added = 0;
+      for (int i = 0; i < g_wpg_cand_count; i++)
+      {
+         if (!g_wpg_cand_used[i]) continue;
+         // do not put a plain waypoint on top of the flag/base waypoint
+         if (WPG_NearKeptWaypoint(g_wpg_cand[i])) continue;
+         if (WaypointAddAtOrigin(g_wpg_cand[i], 0) >= 0)
+            added++;
+      }
+      g_wpg_added += added;
+      g_wpg_phase = 3;
+      g_auto_waypoint = g_wpg_saved_autowp;
+      UTIL_ConsolePrintf("jk_botti: waypoint generation done (%d map objects + %d minimal of %d candidates = %d total)\n",
+         g_wpg_keep_count, added, g_wpg_cand_count, num_waypoints);
+
+      // Calculate minimum expected waypoints for this map (same logic as WaypointLoad)
+      float map_mb = WPG_GetMapSizeMB();
+      int min_expected = 24;
+      if (map_mb >= 8.0f) min_expected = 180;
+      else if (map_mb >= 4.0f) min_expected = 120;
+      else if (map_mb >= 2.0f) min_expected = 80;
+      else if (map_mb >= 1.0f) min_expected = 48;
+      else min_expected = 24;
+
+      // CTF/team objective maps usually need more connectivity.
+      if (g_is_ctf_map)
+      {
+         if (map_mb >= 4.0f && min_expected < 160) min_expected = 160;
+         else if (map_mb >= 2.0f && min_expected < 120) min_expected = 120;
+         else if (min_expected < 80) min_expected = 80;
+      }
+
+      // in automatic mode, write the result straight away and reload the map so the
+      // fresh waypoint graph is loaded cleanly (similar to CZ navmesh regeneration).
+      // Guard: skip reload when the generated set is too sparse to prevent infinite
+      // generation/reload loops (e.g. beach_head-like maps).
+      if (bot_auto_gen_waypoints && num_waypoints >= min_expected)
+      {
+         WaypointSave();
+         UTIL_ConsolePrintf("jk_botti: waypoints saved automatically (%d >= %d min expected), reloading map to apply...\n",
+            num_waypoints, min_expected);
+         char cmd[128];
+         safevoid_snprintf(cmd, sizeof(cmd), "changelevel %s\n", STRING(gpGlobals->mapname));
+         SERVER_COMMAND(cmd);
+      }
+      else if (bot_auto_gen_waypoints && num_waypoints < min_expected)
+      {
+         UTIL_ConsolePrintf("jk_botti: waypoint generation produced %d waypoints, but %d minimum expected for %.2f MB map (auto-gen reload suppressed to prevent loop). Map will continue; adjust wp_cell/waypoints or run generation again later.\n",
+            num_waypoints, min_expected, map_mb);
+      }
+      return;
+   }
+
+   // ---- phase 0: sample the floors ----
+   if (g_wpg_phase != 0)
+      return;
+
+   int processed = 0;
+
+   while (processed < WPG_PER_FRAME)
+   {
+      if (g_wpg_cy >= g_wpg_height)
+      {
+         // this sampling pass is done - go on with the next one
+         g_wpg_pass++;
+         g_wpg_cx = 0;
+         g_wpg_cy = 0;
+
+         if (g_wpg_pass > 0)
+         {
+            // Minimal stock: one coarse sampling pass is enough. Fewer, well
+            // placed waypoints are better than dense coverage.
+            g_wpg_phase = 1;
+            g_wpg_adj_pair = 0;
+            g_wpg_prune_cur = 0;
+            memset(g_wpg_adj, 0, sizeof(g_wpg_adj));
+            UTIL_ConsolePrintf("jk_botti: sampled %d candidate floors (%d probes), building reachability graph...\n",
+               g_wpg_cand_count, g_wpg_probes);
+            return;
+         }
+         continue;
+      }
+
+      // Coarse sampling: every second cell keeps the count low while still
+      // covering the map.
+      if (g_wpg_pass == 0 && ((g_wpg_cx % 2) || (g_wpg_cy % 2)))
+      {
+         g_wpg_cx++;
+         if (g_wpg_cx >= g_wpg_width) { g_wpg_cx = 0; g_wpg_cy++; }
+         continue;
+      }
+
+      float x = g_wpg_min.x + g_wpg_cx * WPG_CELL_SIZE;
+      float y = g_wpg_min.y + g_wpg_cy * WPG_CELL_SIZE;
+
+      // walk down the column, finding every floor level
+      float z = g_wpg_max.z;
+      while (z > g_wpg_min.z)
+      {
+         Vector start(x, y, z);
+         Vector floor;
+         if (!WPG_FindFloor(start, floor))
+         {
+            z -= WPG_MAX_DROP * 0.5f;
+            g_wpg_probes++;
+            continue;
+         }
+
+         // headroom check with the standing hull
+         {
+            TraceResult tr;
+            Vector h_src = floor + Vector(0, 0, 4);
+            Vector h_dst = floor + Vector(0, 0, 68);
+            UTIL_TraceHull(h_src, h_dst, dont_ignore_monsters, head_hull, NULL, &tr);
+            if (tr.fStartSolid || tr.flFraction < 1.0f)
+            {
+               // no standing room - try crouch height
+               Vector c_src = floor + Vector(0, 0, 2);
+               Vector c_dst = floor + Vector(0, 0, 40);
+               UTIL_TraceMove(c_src, c_dst, dont_ignore_monsters, NULL, &tr);
+               if (tr.fStartSolid || tr.flFraction < 1.0f)
+               {
+                  z = floor.z - WPG_MIN_LEVEL;
+                  g_wpg_probes++;
+                  continue;
+               }
+            }
+         }
+
+         // do we already have a waypoint close to this spot?
+         qboolean dup = FALSE;
+         for (int i = 0; i < num_waypoints; i++)
+         {
+            if (waypoints[i].flags & W_FL_DELETED) continue;
+            if ((waypoints[i].origin - floor).Length() < WPG_CELL_SIZE * 0.5f)
+            {
+               dup = TRUE;
+               break;
+            }
+         }
+
+         if (!dup)
+         {
+            // collect as candidate; the pruning pass decides which ones stay
+            if (g_wpg_cand_count < g_wpg_cand_budget)
+            {
+               g_wpg_cand[g_wpg_cand_count] = floor;
+               g_wpg_cand_used[g_wpg_cand_count] = TRUE;
+               g_wpg_cand_count++;
+               g_wpg_added++;
+            }
+         }
+
+         z = floor.z - WPG_MIN_LEVEL;
+         g_wpg_probes++;
+      }
+
+      // next cell
+      g_wpg_cx++;
+      if (g_wpg_cx >= g_wpg_width)
+      {
+         g_wpg_cx = 0;
+         g_wpg_cy++;
+      }
+
+      processed++;
+   }
+}
+
+
+// public wrapper so console commands can add waypoints at a bot's position
+int WaypointAddAt(edict_t *pEntity)
+{
+   return WaypointAdd(pEntity);
+}
+
+static int WaypointAdd(edict_t *pEntity)
 {
    int index;
    int player_index = ENTINDEX(pEntity) - 1;
 
    index = WaypointFindFreeSlot();
    if (index < 0)
-      return;
+      return -1;
 
    // save on mapchange
    g_waypoint_updated = TRUE;
@@ -1218,6 +2505,56 @@ static void WaypointAdd(edict_t *pEntity)
 
    // calculate all the paths to this new waypoint
    WaypointMakePathsWith(index);
+
+   return index;
+}
+
+// For runtime self-heal/breadcrumb waypoints: make links bidirectional when the
+// connection is plausibly traversable both ways (flat-ish). This helps gates/
+// doorways and return routes without forcing impossible drop reversals.
+void WaypointSymmetrizeLinksFlat(int index)
+{
+   if (index < 0 || index >= num_waypoints)
+      return;
+   if (waypoints[index].flags & W_FL_DELETED)
+      return;
+
+   // Ensure outgoing links have reverse on flat-ish connections.
+   PATH &p = paths[index];
+   for (int i = 0; i < p.last_idx_used; i++)
+   {
+      int j = p.index[i];
+      if (j < 0 || j >= num_waypoints || j == index)
+         continue;
+      if (waypoints[j].flags & W_FL_DELETED)
+         continue;
+
+      float dz = fabsf(waypoints[j].origin.z - waypoints[index].origin.z);
+      if (dz <= 45.0f)
+         WaypointAddPath(j, index);
+   }
+
+   // Also ensure incoming flat-ish links get outgoing reverse.
+   for (int j = 0; j < num_waypoints; j++)
+   {
+      if (j == index)
+         continue;
+      if (waypoints[j].flags & W_FL_DELETED)
+         continue;
+
+      PATH &pj = paths[j];
+      qboolean has_to_index = FALSE;
+      for (int k = 0; k < pj.last_idx_used; k++)
+      {
+         if (pj.index[k] == index) { has_to_index = TRUE; break; }
+      }
+      if (!has_to_index)
+         continue;
+
+      float dz = fabsf(waypoints[j].origin.z - waypoints[index].origin.z);
+      if (dz <= 45.0f)
+         WaypointAddPath(index, j);
+   }
 }
 
 
@@ -1658,7 +2995,7 @@ static qboolean WaypointFixOldWaypoints(void)
          UTIL_ConsolePrintf("- Convert %d crouch waypoints to normal waypoints.", crouch_to_normal_count);
 
       if(midair_count)
-         UTIL_ConsolePrintf("- Removed %d mid-air waypoints.", midair_count);
+         UTIL_ConsolePrintf("- Pruned %d mid-air waypoints.", midair_count);
 
       if(unreachable_path_count)
          UTIL_ConsolePrintf("- Removed %d broken waypoint paths.", unreachable_path_count);
@@ -1704,6 +3041,22 @@ qboolean WaypointLoad(edict_t *pEntity)
             UTIL_ConsolePrintf("Waypoints not loaded!\n");
 
             gzclose(bfp);
+            return FALSE;
+         }
+
+         // Expunge waypoint files that have not been renewed/pruned to current
+         // jk_botti standards so they can be regenerated/updated.
+         if (!(header.waypoint_file_flags & WPF_FLAG_RENEWED) ||
+             header.waypoint_file_subversion < WPF_SUBVERSION_CURRENT)
+         {
+            gzclose(bfp);
+            UTIL_ConsolePrintf("Waypoint file %s is outdated/not renewed, moving aside for regeneration...\n", filename);
+            {
+               char bakname[280];
+               safevoid_snprintf(bakname, sizeof(bakname), "%s.bak", filename);
+               if (rename(filename, bakname) != 0)
+                  remove(filename);
+            }
             return FALSE;
          }
 
@@ -1804,6 +3157,41 @@ qboolean WaypointLoad(edict_t *pEntity)
       }
 
       WaypointRouteInit(Changed);
+
+      // Auto-expunge inadequate waypoint sets so map-size-aware generation can rebuild
+      // them (prevents sparse/bad files from persisting when auto-gen is enabled).
+      if (num_waypoints > 0 && bot_auto_gen_waypoints)
+      {
+         float map_mb = WPG_GetMapSizeMB();
+         int min_expected = 24;
+         if (map_mb >= 8.0f) min_expected = 180;
+         else if (map_mb >= 4.0f) min_expected = 120;
+         else if (map_mb >= 2.0f) min_expected = 80;
+         else if (map_mb >= 1.0f) min_expected = 48;
+         else min_expected = 24;
+
+         // CTF/team objective maps usually need more connectivity.
+         if (g_is_ctf_map)
+         {
+            if (map_mb >= 4.0f && min_expected < 160) min_expected = 160;
+            else if (map_mb >= 2.0f && min_expected < 120) min_expected = 120;
+            else if (min_expected < 80) min_expected = 80;
+         }
+
+         if (num_waypoints < min_expected)
+         {
+            UTIL_ConsolePrintf("Waypoint file %s has too few waypoints (%d < %d expected for %.2f MB, auto-gen), moving aside for regeneration...\n",
+               filename, num_waypoints, min_expected, map_mb);
+            {
+               char bakname[280];
+               safevoid_snprintf(bakname, sizeof(bakname), "%s.bak", filename);
+               if (rename(filename, bakname) != 0)
+                  remove(filename);
+            }
+            WaypointInit();
+            return FALSE;
+         }
+      }
    }
    else
    {
@@ -1907,8 +3295,8 @@ void WaypointSave(void)
    safe_strcopy(header.filetype, sizeof(header.filetype), WAYPOINT_MAGIC);
 
    header.waypoint_file_version = WAYPOINT_VERSION;
-   header.waypoint_file_subversion = WPF_SUBVERSION_1_10;
-   header.waypoint_file_flags = 0;
+   header.waypoint_file_subversion = WPF_SUBVERSION_CURRENT;
+   header.waypoint_file_flags = WPF_FLAG_RENEWED;
 
    header.number_of_waypoints = num_waypoints;
 
@@ -1917,6 +3305,14 @@ void WaypointSave(void)
 
    safevoid_snprintf(mapname, sizeof(mapname), "%s.wpt", STRING(gpGlobals->mapname));
    UTIL_BuildFileName_N(filename, sizeof(filename), "addons/jk_botti/waypoints", mapname);
+
+   // Automatic backup: keep previous waypoint file as .bak before overwriting.
+   {
+      char bakname[280];
+      safevoid_snprintf(bakname, sizeof(bakname), "%s.bak", filename);
+      if (rename(filename, bakname) == 0)
+         UTIL_ConsolePrintf("Waypoint backup: %s -> %s\n", filename, bakname);
+   }
 
    UTIL_ConsolePrintf("Saving waypoint file: %s\n", filename);
 
@@ -2834,16 +4230,13 @@ static qboolean WaypointRouteInitLoadCached(qboolean ForceRebuild, unsigned int 
    {
       char header[16];
       unsigned int num_items;
+      qboolean ok = FALSE;
 
-      // first try read header 'jkbotti_matrixA\0', 16 bytes
+      // first read header 'jkbotti_matrixA\0', 16 bytes
       num_items = gzread(bfp, header, 16);
-      if(num_items != 16 || strcmp(header, "jkbotti_matrixA\0") != 0)
+      if(num_items != 16 || strcmp(header, "jkbotti_matrixA") != 0)
       {
-         // if couldn't read enough data
          UTIL_ConsolePrintf("[matrix load] - error reading first matrix file header, recalculating...\n");
-
-         shortest_path = NULL;
-         from_to = NULL;
       }
       else
       {
@@ -2851,23 +4244,15 @@ static qboolean WaypointRouteInitLoadCached(qboolean ForceRebuild, unsigned int 
 
          if (num_items != array_size)
          {
-            // if couldn't read enough data
             UTIL_ConsolePrintf("[matrix load] - error reading enough path items, recalculating...\n");
-
-            shortest_path = NULL;
-            from_to = NULL;
          }
          else
          {
-            // first try read header 'jkbotti_matrixB\0', 16 bytes
+            // read header 'jkbotti_matrixB\0', 16 bytes
             num_items = gzread(bfp, header, 16);
-            if(num_items != 16 || strcmp(header, "jkbotti_matrixB\0") != 0)
+            if(num_items != 16 || strcmp(header, "jkbotti_matrixB") != 0)
             {
-               // if couldn't read enough data
                UTIL_ConsolePrintf("[matrix load] - error reading second matrix file header, recalculating...\n");
-
-               shortest_path = NULL;
-               from_to = NULL;
             }
             else
             {
@@ -2875,30 +4260,41 @@ static qboolean WaypointRouteInitLoadCached(qboolean ForceRebuild, unsigned int 
 
                if (num_items != array_size)
                {
-                  // if couldn't read enough data
                   UTIL_ConsolePrintf("[matrix load] - error reading enough path items, recalculating...\n");
-
-                  shortest_path = NULL;
-                  from_to = NULL;
                }
-
-               wp_matrix_initialized = TRUE;
-               wp_matrix_save_on_mapend = FALSE;
+               else
+               {
+                  ok = TRUE;
+               }
             }
          }
       }
 
       gzclose(bfp);
+
+      if (ok)
+      {
+         wp_matrix_initialized = TRUE;
+         wp_matrix_save_on_mapend = FALSE;
+         return TRUE;
+      }
+
+      // Bad/corrupt/incompatible matrix cache: delete it so it won't spam on every load.
+      unlink(filename2);
+      shortest_path = NULL;
+      from_to = NULL;
+      wp_matrix_initialized = FALSE;
+      return FALSE;
    }
    else
    {
       UTIL_ConsolePrintf("[matrix load] - Error reading waypoint paths!\n");
-
+      unlink(filename2);
       shortest_path = NULL;
       from_to = NULL;
+      wp_matrix_initialized = FALSE;
+      return FALSE;
    }
-
-   return (shortest_path != NULL) ? TRUE : FALSE;
 }
 
 

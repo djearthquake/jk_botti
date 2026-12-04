@@ -23,15 +23,19 @@
 #include "bot_sound.h"
 #include "bot_trace.h"
 #include "player.h"
+#include "util.h"
 
 extern bot_weapon_t weapon_defs[MAX_WEAPONS];
 extern qboolean b_observer_mode;
 extern qboolean is_team_play;
 extern qboolean checked_teamplay;
+extern qboolean g_is_ctf_map;
 extern int num_logos;
 extern int submod_id;
 extern qboolean b_botdontshoot;
 extern int bot_shoot_breakables;
+extern int BotCTFGetBotTeamNum(edict_t *pEdict);
+extern int BotCTFGetFlagTeamNum(edict_t *pFlag);
 
 char g_team_list[TEAMPLAY_TEAMLISTLENGTH];
 char g_team_names[MAX_TEAMS][MAX_TEAMNAME_LENGTH];
@@ -560,8 +564,75 @@ static qboolean FCanShootInHead(edict_t * pEdict, edict_t * pTarget, const Vecto
 }
 
 
+// Get CTF team for any entity (bot or human). Returns 0 if unknown.
+int BotCTFGetPlayerTeamNum(edict_t *pEdict)
+{
+   if (!pEdict) return 0;
+
+   // PRIMARY: game mod's own team name (authoritative)
+   {
+      const char *gteam = UTIL_GetGameTeamName(pEdict);
+      if (gteam)
+      {
+         if (!stricmp(gteam, "opposing force") || !stricmp(gteam, "opfor"))
+            return 2;
+         if (!stricmp(gteam, "black mesa") || !stricmp(gteam, "blackmesa"))
+            return 1;
+      }
+   }
+
+   // Bots: use our explicit ctf_desired_team assignment
+   extern bot_t bots[32];
+   for (int i = 0; i < 32; i++)
+   {
+      if (bots[i].is_used && bots[i].pEdict == pEdict)
+      {
+         if (bots[i].ctf_desired_team >= 1 && bots[i].ctf_desired_team <= 2)
+            return bots[i].ctf_desired_team;
+         break;
+      }
+   }
+
+   // v.team (set by engine after jointeam/selectchar)
+   // Trust v.team for OP4 team modes (CTF and CP) when it indicates a valid team.
+   if (g_is_ctf_map || submod_id == SUBMOD_OP4)
+   {
+      int t = (int)pEdict->v.team;
+      if (t == 1 || t == 2)
+         return t;
+   }
+
+   // UTIL_GetTeam string fallback
+   char team[32] = {0};
+   UTIL_GetTeam(pEdict, team, sizeof(team));
+   if (!stricmp(team, "opposing force") || !stricmp(team, "opfor"))
+      return 2;
+   if (!stricmp(team, "black mesa") || !stricmp(team, "blackmesa"))
+      return 1;
+
+   return 0;
+}
+
 static qboolean AreTeamMates(edict_t * pOther, edict_t * pEdict)
 {
+   // On OP4 team modes (CTF/CP etc.), use bot team detection (works even when
+   // is_team_play is FALSE, since teams may be assigned via jointeam/menus).
+   // In plain DM (non-CTF, non-teamplay) don't force friendly treatment when
+   // team info is unknown, or bots may never engage human players.
+   if ((g_is_ctf_map || submod_id == SUBMOD_OP4) && (g_is_ctf_map || is_team_play))
+   {
+      int t1 = BotCTFGetPlayerTeamNum(pOther);
+      int t2 = BotCTFGetPlayerTeamNum(pEdict);
+
+      // Both teams detected reliably - compare them
+      if (t1 >= 1 && t1 <= 2 && t2 >= 1 && t2 <= 2)
+         return (t1 == t2) ? TRUE : FALSE;
+
+      // If either team is unknown, don't assume enemy - avoid friendly fire
+      if (t1 == 0 || t2 == 0)
+         return TRUE;
+   }
+
    // is team play enabled?
    if (is_team_play)
    {
@@ -1221,6 +1292,60 @@ static qboolean BotFindEnemySearchSound(bot_t &pBot, edict_t *&pNewEnemy, Vector
 }
 
 
+static qboolean BotIsCarryingEnemyFlag(bot_t &pBot)
+{
+   if (!g_is_ctf_map || !pBot.pEdict)
+      return FALSE;
+   int my_team = BotCTFGetBotTeamNum(pBot.pEdict);
+   if (my_team == 0) return FALSE;
+   edict_t *p = NULL;
+   while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+   {
+      if (p->v.owner != pBot.pEdict)
+         continue;
+      int flag_team = BotCTFGetFlagTeamNum(p);
+      if (flag_team != my_team && flag_team != 0)
+         return TRUE;
+   }
+   return FALSE;
+}
+
+static qboolean BotShouldSuppressCombat(bot_t &pBot)
+{
+   if (!g_is_ctf_map)
+      return FALSE;
+   // PRIMARY DIRECTIVE: capture flag and bring it back to home flag.
+   // Flag running overrides combat - flee combat to get/cap the flag.
+   if (BotIsCarryingEnemyFlag(pBot))
+   {
+      // carrying enemy flag: run home, return fire only if attacked recently
+      if (pBot.f_last_time_attacked > 0.0f &&
+          gpGlobals->time - pBot.f_last_time_attacked < 3.0f)
+         return FALSE;
+      return TRUE;
+   }
+   // going for enemy flag: thirsty for it like armor/health, don't stop to fight
+   edict_t *enemy_flag = NULL;
+   edict_t *p = NULL;
+   while ((p = UTIL_FindEntityByClassname(p, "item_ctfflag")) != NULL)
+   {
+      int flag_team = BotCTFGetFlagTeamNum(p);
+      int my_team = BotCTFGetBotTeamNum(pBot.pEdict);
+      if (flag_team != 0 && my_team != 0 && flag_team != my_team && !p->v.owner)
+      {
+         enemy_flag = p;
+         break;
+      }
+   }
+   if (enemy_flag)
+   {
+      float dist = (pBot.pEdict->v.origin - enemy_flag->v.origin).Length();
+      if (dist < 400.0f)
+         return TRUE; // close to enemy flag: don't stop to fight, grab it
+   }
+   return FALSE;
+}
+
 //
 void BotFindEnemy( bot_t &pBot )
 {
@@ -1232,6 +1357,13 @@ void BotFindEnemy( bot_t &pBot )
 
    if (BotFindEnemyCheckDontShoot(pBot))
       return;
+
+   if (BotShouldSuppressCombat(pBot))
+   {
+      if (pBot.pBotEnemy != NULL)
+         BotRemoveEnemy(pBot, FALSE, "ctf_run");
+      return;
+   }
 
    if (BotFindEnemyMaintainCurrent(pBot))
       return;
@@ -1457,6 +1589,7 @@ static void BotFireSelectedWeaponSetShootTime(bot_t &pBot, const bot_weapon_sele
       {
          pBot.f_satchel_detonate_time = gpGlobals->time + 30.0;  // 30s force-detonate deadline
          pBot.f_satchel_check_time = gpGlobals->time + 2.0;      // first check after throw settles
+         pBot.i_satchel_retry_count = 0;
          pBot.current_weapon_index = -1;  // force re-eval -> switch to better weapon
       }
    }
@@ -2086,6 +2219,7 @@ static qboolean BotShouldDetonateSatchel(bot_t &pBot)
    {
       pBot.f_satchel_detonate_time = 0;
       pBot.b_satchel_detonating = FALSE;
+      pBot.i_satchel_retry_count = 0;
    }
 
    return FALSE;
@@ -2102,11 +2236,28 @@ static qboolean BotDetonateSatchel_HandleDetonating(bot_t &pBot)
       pEdict->v.button |= IN_ATTACK;     // detonate (primary when m_chargeReady==1)
       pBot.f_satchel_detonate_time = 0;
       pBot.b_satchel_detonating = FALSE;
+      pBot.i_satchel_retry_count = 0;
       pBot.f_shoot_time = gpGlobals->time + 0.5;
       pBot.current_weapon_index = -1;
    }
    else
    {
+      // The weapon switch did not happen. Either the bot lost the satchel
+      // (dropped it, someone else took it, ...) or the game did not process
+      // the select command. Count the failures and give up after a few tries
+      // instead of looping forever - the charge detonates by itself after
+      // 30 seconds anyway.
+      pBot.i_satchel_retry_count++;
+
+      if (pBot.i_satchel_retry_count > 10 || !BotIsCarryingWeapon(pBot, VALVE_WEAPON_SATCHEL))
+      {
+         pBot.f_satchel_detonate_time = 0;
+         pBot.b_satchel_detonating = FALSE;
+         pBot.i_satchel_retry_count = 0;
+         pBot.current_weapon_index = -1;  // force re-evaluation of the weapon
+         return FALSE;
+      }
+
       UTIL_SelectItem(pEdict, "weapon_satchel");  // retry select
       // Keep normal firing suppressed until the satchel switch completes
       pBot.f_shoot_time = gpGlobals->time + 0.3;
@@ -2142,6 +2293,7 @@ static qboolean BotDetonateSatchel_CheckAndCommit(bot_t &pBot)
       // Already holding satchel - detonate immediately
       pEdict->v.button |= IN_ATTACK;
       pBot.f_satchel_detonate_time = 0;
+      pBot.i_satchel_retry_count = 0;
       pBot.f_shoot_time = gpGlobals->time + 0.5;
       pBot.current_weapon_index = -1;
    }
@@ -2149,6 +2301,7 @@ static qboolean BotDetonateSatchel_CheckAndCommit(bot_t &pBot)
    {
       // Need to switch to satchel first, then detonate next frame
       pBot.b_satchel_detonating = TRUE;
+      pBot.i_satchel_retry_count = 0;
       UTIL_SelectItem(pEdict, "weapon_satchel");
       pBot.f_shoot_time = gpGlobals->time + 0.3;
    }
@@ -2166,6 +2319,166 @@ qboolean BotDetonateSatchel(bot_t &pBot)
       return BotDetonateSatchel_HandleDetonating(pBot);
 
    return BotDetonateSatchel_CheckAndCommit(pBot);
+}
+
+
+// -----------------------------------------------------------------------------
+// Trip mine support (OP4)
+//
+// The OP4 trip mine is a throwable weapon: primary fire throws it, it lands
+// and arms itself where it came down. Bots use them to slow down the enemies
+// that push into the base they defend.
+//
+// The weapon id is looked up at runtime from the weapon list the game sends
+// at start up, so nothing here depends on a hard coded weapon id and game mods
+// without a trip mine are simply skipped.
+// -----------------------------------------------------------------------------
+
+int BotGetTripmineWeaponId(void)
+{
+   static int cached_id = -1;
+   static float next_try = 0.0f;
+
+   if (cached_id >= 0)
+      return cached_id;
+
+   // the weapon list arrives a bit after the map start, so retry until we
+   // either find the weapon or give up on it
+   if (gpGlobals->time < next_try)
+      return -1;
+
+   next_try = gpGlobals->time + 5.0f;
+   cached_id = BotGetWeaponIdByClassname("weapon_tripmine");
+
+   return cached_id;
+}
+
+
+qboolean BotHasTripmine(bot_t &pBot)
+{
+   int tm_id = BotGetTripmineWeaponId();
+
+   if (tm_id <= 0)
+      return FALSE;
+
+   return ((pBot.pEdict->v.weapons & (1u << tm_id)) != 0);
+}
+
+
+// find a trip mine pickup that is still lying on the ground
+edict_t *BotFindTripminePickup(edict_t *pEdict, float radius)
+{
+   edict_t *pent = NULL;
+
+   while ((pent = UTIL_FindEntityInSphere(pent, pEdict->v.origin, radius)) != NULL)
+   {
+      if (!FIsClassname("weapon_tripmine", pent))
+         continue;
+
+      // somebody owns it already or it is waiting to respawn
+      if (pent->v.effects & EF_NODRAW)
+         continue;
+
+      return pent;
+   }
+
+   return NULL;
+}
+
+
+// Lay a trip mine at the bots feet. Returns TRUE on the frame the mine is
+// actually thrown.
+qboolean BotDeployTripmine(bot_t &pBot)
+{
+   if (!bot_ctf_tripmine || submod_id != SUBMOD_OP4)
+      return FALSE;
+
+   edict_t *pEdict = pBot.pEdict;
+   int tm_id = BotGetTripmineWeaponId();
+
+   if (tm_id <= 0)
+      return FALSE;
+
+   // does the bot still carry the mine?
+   if ((pEdict->v.weapons & (1u << tm_id)) == 0)
+   {
+      pBot.i_tripmine_state = 0;
+      return FALSE;
+   }
+
+   // any mines left to throw?
+   int ammo_index = weapon_defs[tm_id].iAmmo1;
+   if (ammo_index >= 0 && pBot.m_rgAmmo[ammo_index] <= 0)
+      return FALSE;
+
+   // an enemy showed up - forget about laying mines for now
+   if (pBot.i_tripmine_state != 0 && pBot.pBotEnemy != NULL)
+   {
+      pBot.i_tripmine_state = 0;
+      return FALSE;
+   }
+
+   if (pBot.i_tripmine_state == 1)
+   {
+      // waiting for the weapon switch to go through
+      if (pBot.current_weapon.iId == tm_id)
+      {
+         pBot.i_tripmine_state = 2;
+         pBot.f_tripmine_state_time = gpGlobals->time;
+      }
+      else if (gpGlobals->time - pBot.f_tripmine_state_time > 1.0f)
+      {
+         pBot.i_tripmine_state = 0;  // switch did not work out, give up
+      }
+      return FALSE;
+   }
+
+   if (pBot.i_tripmine_state == 2)
+   {
+      // look down so the mine drops right in front of the bot
+      pEdict->v.idealpitch = -55.0f;
+      BotFixIdealPitch(pEdict);
+
+      // wait until we are actually looking down before throwing
+      if (pEdict->v.v_angle.x > -30.0f && gpGlobals->time - pBot.f_tripmine_state_time < 1.5f)
+         return FALSE;
+
+      pEdict->v.button |= IN_ATTACK;    // throw it
+
+      pBot.i_tripmine_deployed++;
+      pBot.i_tripmine_state = 0;
+      pBot.f_tripmine_time = gpGlobals->time + BOT_TRIPMINE_COOLDOWN;
+      pBot.f_shoot_time = gpGlobals->time + 0.5;
+      pBot.current_weapon_index = -1;    // switch back to a real weapon
+
+      return TRUE;
+   }
+
+   // decide whether to lay a mine at all
+   if (pBot.pBotEnemy != NULL)
+      return FALSE;
+
+   // a bot that is running the flag must not stop to lay mines
+   if (pBot.b_was_carrying_enemy_flag || pBot.wpt_goal_type == WPT_GOAL_FLAG_GOAL)
+      return FALSE;
+
+   if (pBot.i_tripmine_deployed >= BOT_TRIPMINE_MAX_PER_LIFE)
+      return FALSE;
+
+   if (gpGlobals->time < pBot.f_tripmine_time)
+      return FALSE;
+
+   // has to be standing still on solid ground
+   if (!pBot.b_on_ground || pEdict->v.velocity.Length() > 50.0f)
+      return FALSE;
+
+   // start the deployment
+   pBot.i_tripmine_state = 1;
+   pBot.f_tripmine_state_time = gpGlobals->time;
+   UTIL_SelectItem(pEdict, "weapon_tripmine");
+   pBot.f_shoot_time = gpGlobals->time + 0.3;
+
+   return FALSE;
 }
 
 

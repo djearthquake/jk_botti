@@ -640,10 +640,11 @@ void BotChatTalk(bot_t &pBot)
 
    if ((bot_chat_count > 0) && (pBot.f_bot_chat_time < gpGlobals->time))
    {
+      // Always advance the timer so chat_percent is obeyed (probability per interval, not per frame)
+      pBot.f_bot_chat_time = gpGlobals->time + 30.0;
+
       if (RANDOM_LONG2(1,100) <= pBot.chat_percent)
       {
-         pBot.f_bot_chat_time = gpGlobals->time + 30.0;
-
          int chat_index = BotChatPickRandom(bot_chat_count, recent_bot_chat);
 
          BotChatGetText(&bot_chat[chat_index], chat_text, sizeof(chat_text));

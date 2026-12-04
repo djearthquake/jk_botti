@@ -309,12 +309,28 @@ static int test_name_truncation(void)
    return 0;
 }
 
+static int test_name_duplicates_skipped(void)
+{
+   TEST("BotNameInit: duplicate names skipped");
+   reset_config_state();
+   create_temp_file("Alpha\nBeta\nalpha\nBeta\nGamma\n", tmp_name_path, sizeof(tmp_name_path));
+
+   BotNameInit();
+   ASSERT_INT(number_names, 3);
+   ASSERT_STR(bot_names[0], "Alpha");
+   ASSERT_STR(bot_names[1], "Beta");
+   ASSERT_STR(bot_names[2], "Gamma");
+
+   PASS();
+   return 0;
+}
+
 static int test_name_max_limit(void)
 {
    TEST("BotNameInit: stops at MAX_BOT_NAMES");
    reset_config_state();
 
-   char content[8192] = "";
+   char content[32768] = "";
    for (int i = 0; i < MAX_BOT_NAMES + 5; i++) {
       char line[64];
       snprintf(line, sizeof(line), "Bot%d\n", i);
@@ -370,6 +386,7 @@ int main(void)
    fail |= test_name_sanitization();
    fail |= test_name_all_invalid_becomes_empty_skipped();
    fail |= test_name_truncation();
+   fail |= test_name_duplicates_skipped();
    fail |= test_name_max_limit();
    fail |= test_name_high_ascii_removed();
 

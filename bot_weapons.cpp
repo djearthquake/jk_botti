@@ -403,6 +403,24 @@ int GetWeaponItemFlag(const char * classname)
    return(itemflag);
 }
 
+// find weapon id (v.weapons bit index) by weapon entity classname
+int BotGetWeaponIdByClassname(const char *classname)
+{
+   if (classname == NULL || classname[0] == 0)
+      return -1;
+
+   for (int i = 0; i < MAX_WEAPONS; i++)
+   {
+      if (weapon_defs[i].szClassname[0] == 0)
+         continue;
+
+      if (strcmp(weapon_defs[i].szClassname, classname) == 0)
+         return weapon_defs[i].iId;
+   }
+
+   return -1;
+}
+
 // find ammo itemflag
 int GetAmmoItemFlag(const char * classname)
 {
