@@ -194,6 +194,10 @@ void WaypointInit(void)
 {
    int i;
 
+   // A matrix calculation may still be running for the previous map or
+   // waypoint set. Stop it before clearing the matrix pointers below.
+   WaypointSlowFloydsStop();
+
    // have any waypoint path nodes been allocated yet?
    if (g_waypoint_paths)
       WaypointFree();  // must free previously allocated path memory
@@ -3156,8 +3160,6 @@ qboolean WaypointLoad(edict_t *pEntity)
          }
       }
 
-      WaypointRouteInit(Changed);
-
       // Auto-expunge inadequate waypoint sets so map-size-aware generation can rebuild
       // them (prevents sparse/bad files from persisting when auto-gen is enabled).
       if (num_waypoints > 0 && bot_auto_gen_waypoints)
@@ -3192,6 +3194,8 @@ qboolean WaypointLoad(edict_t *pEntity)
             return FALSE;
          }
       }
+
+      WaypointRouteInit(Changed);
    }
    else
    {
@@ -4052,6 +4056,16 @@ static int WaypointSlowFloyds(unsigned short *shortest_path, unsigned short *fro
 
    if(slow_floyds.state == -1)
       return -1;
+
+   // The state machine can outlive the matrix it was started for (for example
+   // when a sparse waypoint file is expunged mid-load or the map changes while
+   // the matrix is still being calculated). Never write through a cleared
+   // matrix pointer.
+   if(unlikely(shortest_path == NULL || from_to == NULL))
+   {
+      slow_floyds.state = -1;
+      return -1;
+   }
 
    if(slow_floyds.state == 0)
    {

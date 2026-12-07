@@ -303,6 +303,16 @@ static int test_WaypointInit(void)
    ASSERT_INT(wp_matrix_initialized, FALSE);
    PASS();
 
+   TEST("stops a pending Floyd matrix calculation");
+   reset_waypoint_state();
+   shortest_path = waypoint_matrix_mem_array_shortest_path;
+   from_to = waypoint_matrix_mem_array_from_to_array;
+   slow_floyds.state = 0;
+   WaypointInit();
+   ASSERT_INT(WaypointSlowFloydsState(), -1);
+   ASSERT_INT(WaypointSlowFloyds(), -1);
+   PASS();
+
    return 0;
 }
 
@@ -1001,6 +1011,39 @@ static int test_WaypointSaveLoad(void)
       int pi = -1;
       ASSERT_INT(WaypointFindPath(pi, 0), 1);
       ASSERT_INT(WaypointFindPath(pi, 0), 2);
+   }
+   leave_temp_dir();
+   PASS();
+
+   TEST("sparse current-format file is expunged without arming Floyd");
+   reset_waypoint_state();
+   enter_temp_dir();
+   gpGlobals->mapname = (string_t)(long)"testmap";
+   g_waypoint_updated = TRUE;
+   bot_auto_gen_waypoints = 1;
+
+   setup_waypoint(0, Vector(10, 20, 30), 0, 0);
+   setup_waypoint(1, Vector(100, 200, 300), 0, 0);
+   setup_path(0, 1);
+   setup_path(1, 0);
+   g_waypoint_paths = TRUE;
+
+   // Save writes a current-format (renewed, subversion 4) file. With only two
+   // waypoints it is below the 24-waypoint minimum, so WaypointLoad expunges it.
+   WaypointSave();
+   WaypointInit();
+
+   qboolean expunged = WaypointLoad(NULL);
+   bot_auto_gen_waypoints = 0;
+   ASSERT_INT(expunged, FALSE);
+   ASSERT_INT(WaypointSlowFloydsState(), -1);
+   ASSERT_INT(WaypointSlowFloyds(), -1);
+
+   {
+      char bak[512];
+      snprintf(bak, sizeof(bak),
+               "%s/valve/addons/jk_botti/waypoints/testmap.wpt.bak", test_tmpdir);
+      unlink(bak);
    }
    leave_temp_dir();
    PASS();
@@ -2786,6 +2829,15 @@ static int test_WaypointSlowFloydsHelpers(void)
    slow_floyds.state = 3;
    ASSERT_INT(WaypointSlowFloydsState(), 3);
    WaypointSlowFloydsStop();
+   ASSERT_INT(WaypointSlowFloydsState(), -1);
+   PASS();
+
+   TEST("bails out when matrix pointers are NULL");
+   reset_waypoint_state();
+   shortest_path = NULL;
+   from_to = NULL;
+   slow_floyds.state = 0;
+   ASSERT_INT(WaypointSlowFloyds(), -1);
    ASSERT_INT(WaypointSlowFloydsState(), -1);
    PASS();
 
